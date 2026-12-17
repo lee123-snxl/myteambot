@@ -11,6 +11,8 @@ pub struct HttpRequest {
     pub timeout_secs: u64,
     /// 为 0 时最多读 8MB。
     pub max_bytes: usize,
+    /// 为 0 时沿用客户端默认的重定向次数。
+    pub redirects: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,18 +20,25 @@ pub struct HttpResponse {
     pub status: u16,
     pub body: String,
     pub bytes: Vec<u8>,
+    pub content_type: String,
 }
 
 impl HttpResponse {
     pub fn text(status: u16, body: impl Into<String>) -> Self {
         let body = body.into();
         let bytes = body.as_bytes().to_vec();
-        Self { status, body, bytes }
+        Self { status, body, bytes, content_type: String::new() }
     }
 
     pub fn binary(status: u16, bytes: Vec<u8>) -> Self {
         let body = String::from_utf8(bytes.clone()).unwrap_or_default();
-        Self { status, body, bytes }
+        Self { status, body, bytes, content_type: String::new() }
+    }
+
+    pub fn typed(status: u16, content_type: &str, body: impl Into<String>) -> Self {
+        let mut response = Self::text(status, body);
+        response.content_type = content_type.to_string();
+        response
     }
 }
 
@@ -41,6 +50,9 @@ pub fn send(request: &HttpRequest) -> Result<HttpResponse, String> {
     let mut builder = ureq::AgentBuilder::new()
         .timeout(timeout)
         .tls_connector(Arc::new(connector));
+    if request.redirects > 0 {
+        builder = builder.redirects(request.redirects as u32);
+    }
     if let Some(proxy) = crate::proxy::current_for(&request.url) {
         if let Ok(proxy) = ureq::Proxy::new(proxy) {
             builder = builder.proxy(proxy);
@@ -72,6 +84,7 @@ pub fn send(request: &HttpRequest) -> Result<HttpResponse, String> {
 }
 
 fn read_response(status: u16, response: ureq::Response, limit: usize) -> Result<HttpResponse, String> {
+    let content_type = response.header("content-type").unwrap_or("").to_string();
     let mut reader = response.into_reader().take(limit as u64 + 1);
     let mut buf = Vec::new();
     reader
@@ -81,5 +94,5 @@ fn read_response(status: u16, response: ureq::Response, limit: usize) -> Result<
         return Err("响应过大".into());
     }
     let body = String::from_utf8(buf.clone()).unwrap_or_default();
-    Ok(HttpResponse { status, body, bytes: buf })
+    Ok(HttpResponse { status, body, bytes: buf, content_type })
 }

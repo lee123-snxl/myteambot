@@ -6,11 +6,18 @@ use base64::Engine;
 
 use local_bot::bots::{self, Bot};
 use local_bot::chat;
+use local_bot::documents;
 use local_bot::folder;
-use local_bot::group::{self, GroupMessage, Preview};
+use local_bot::mcp::{self, Server};
+use local_bot::search;
+use local_bot::terminal;
+use local_bot::tools::{self, Permit, Session};
+use local_bot::trigger::{self, Action, Event, Moment};
+use local_bot::group::{self, Group, GroupMessage, Preview};
 use local_bot::http_client::{self, HttpRequest, HttpResponse};
 use local_bot::image_gen;
 use local_bot::media::{self, Loaded};
+use local_bot::mention;
 use local_bot::pick_folder;
 use local_bot::providers::{self, Provider, Turn};
 use local_bot::proxy;
@@ -62,6 +69,7 @@ fn traverse_store_roundtrip_and_corrupt_file() {
         provider_id: String::new(),
         model: String::new(),
         folder: String::new(),
+        ..Bot::draft()
     };
     store.save_vec("bots.json", &[bot.clone()]).unwrap();
     store.save_vec("bots.json", &[bot.clone()]).unwrap();
@@ -92,6 +100,8 @@ fn traverse_presets_and_kind_changes() {
         if preset.group == "本地" {
             local += 1;
             assert!(preset.base_url.contains("127.0.0.1"), "{}", preset.name);
+        } else if preset.group == "搜索" {
+            assert_eq!(preset.task, "search");
         } else {
             cloud += 1;
             assert!(preset.base_url.starts_with("https://"), "{}", preset.name);
@@ -221,11 +231,14 @@ fn traverse_urls_for_every_kind() {
 #[test]
 fn traverse_chat_request_and_response_for_every_kind() {
     let turns = vec![
-        Turn { role: "assistant".into(), content: "先忽略".into() },
-        Turn { role: "user".into(), content: "你好".into() },
-        Turn { role: "error".into(), content: "不要发给模型".into() },
+        Turn::text("assistant", "先忽略"),
+        Turn::text("user", "你好"),
+        Turn::text("error", "不要发给模型"),
     ];
     for kind in providers::KINDS {
+        if search::is_kind(kind) {
+            continue;
+        }
         let mut provider = named("测试", kind, providers::default_base(kind));
         provider.model = "unit-model".into();
         provider.api_key = "secret".into();
@@ -267,7 +280,7 @@ fn traverse_chat_request_and_response_for_every_kind() {
 
     let mut many = Vec::new();
     for index in 0..45 {
-        many.push(Turn { role: "user".into(), content: format!("m-{index}") });
+        many.push(Turn::text("user", format!("m-{index}")));
     }
     let provider = named_model("openai", "m");
     let request = providers::build_chat_request(&provider, "", &many).unwrap();
@@ -341,6 +354,10 @@ fn traverse_model_list_parsing_and_probe() {
     assert!(failed.contains("拒绝连接"));
 
     for kind in providers::KINDS {
+        if search::is_kind(kind) {
+            assert!(providers::build_models_request(&named("列表", kind, providers::default_base(kind))).is_err());
+            continue;
+        }
         let mut provider = named("列表", kind, providers::default_base(kind));
         if kind == &"azure" {
             provider.model = "deploy".into();
@@ -375,6 +392,7 @@ fn traverse_bot_crud() {
         provider_id: String::new(),
         model: "local".into(),
         folder: String::new(),
+        ..Bot::draft()
     })
     .unwrap();
     assert_eq!(bots::list(&store).unwrap().len(), 1);
@@ -391,6 +409,9 @@ fn traverse_chat_dispatch_across_kinds() {
     let tmp = Tmp::new();
     let store = tmp.store();
     for kind in providers::KINDS {
+        if search::is_kind(kind) {
+            continue;
+        }
         let provider = providers::upsert(&store, Provider {
             name: format!("{kind} 提供方"),
             kind: (*kind).into(),
@@ -485,6 +506,7 @@ fn traverse_http_client_against_local_server() {
         body: Some("{\"ping\":1}".into()),
         timeout_secs: 5,
         max_bytes: 0,
+        redirects: 0,
     })
     .unwrap();
     assert_eq!(response.status, 200);
@@ -498,6 +520,7 @@ fn traverse_http_client_against_local_server() {
         body: None,
         timeout_secs: 5,
         max_bytes: 0,
+        redirects: 0,
     })
     .unwrap();
     assert_eq!(response.status, 401);
@@ -511,6 +534,7 @@ fn traverse_http_client_against_local_server() {
         body: None,
         timeout_secs: 5,
         max_bytes: 0,
+        redirects: 0,
     })
     .unwrap();
     assert_eq!(response.status, 200);
@@ -527,6 +551,7 @@ fn traverse_http_client_against_local_server() {
         body: None,
         timeout_secs: 3,
         max_bytes: 0,
+        redirects: 0,
     })
     .unwrap_err();
     assert!(err.contains("网络错误"), "{err}");
@@ -551,6 +576,7 @@ fn traverse_https_uses_system_tls() {
         body: None,
         timeout_secs: 5,
         max_bytes: 0,
+        redirects: 0,
     })
     .unwrap_err();
     assert!(
@@ -646,6 +672,7 @@ fn traverse_group_members_and_turns() {
             file: String::new(),
             input_tokens: 0,
             output_tokens: 0,
+            attachments: Vec::new(),
         }
     );
     assert_eq!(messages[1].role, "assistant");
@@ -741,6 +768,167 @@ fn traverse_group_members_and_turns() {
     assert!(group::commit_reply(&store, &group_id, &yi.id, "晚到").unwrap().is_empty());
     assert!(group::take_next(&store, &group_id, vec![yi.id.clone()]).unwrap().is_none());
     assert!(!tmp.path.join(format!("group-chats/{group_id}.json")).exists());
+}
+
+#[test]
+fn traverse_group_mutual_mentions_are_prioritized_and_bounded() {
+    let tmp = Tmp::new();
+    let store = tmp.store();
+    let provider = providers::upsert(&store, Provider {
+        name: "本地".into(),
+        model: "test-model".into(),
+        ..Provider::from_preset(providers::presets().iter().find(|item| item.name == "Ollama").unwrap())
+    })
+    .unwrap();
+    let alpha = make_bot(&store, "甲", &provider.id);
+    let beta = make_bot(&store, "乙", &provider.id);
+    let group = group::create(&store, "互相讨论").unwrap();
+    group::add_bot(&store, &group.id, &alpha.id).unwrap();
+    group::add_bot(&store, &group.id, &beta.id).unwrap();
+
+    let mut calls = Vec::new();
+    let mut alpha_turns = 0;
+    let messages = drain_group(&store, &group.id, "@甲 讨论这个想法", |bot_id, request| {
+        calls.push((bot_id.to_string(), request.body.clone().unwrap()));
+        assert!(calls.last().unwrap().1.contains("互相点名"));
+        if bot_id == alpha.id {
+            alpha_turns += 1;
+            if alpha_turns == 1 {
+                Ok(reply_for("ollama", "我先提出假设。@乙 你觉得用户会为此改变习惯吗？"))
+            } else {
+                Ok(reply_for("ollama", "听了乙的顾虑后，我会先用小范围试点验证。@乙 你认为这个验证能区分付费意愿吗？"))
+            }
+        } else if bot_id == beta.id {
+            Ok(reply_for("ollama", "我担心迁移成本。@甲 你准备如何观察真实行为？"))
+        } else {
+            unreachable!("非群组成员 {bot_id}");
+        }
+    })
+    .unwrap();
+
+    assert_eq!(calls.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), vec![alpha.id.as_str(), beta.id.as_str(), alpha.id.as_str(), beta.id.as_str()]);
+    assert!(role_text(&calls[1].1, "user").contains("@乙 你觉得用户会为此改变习惯吗？"));
+    assert!(role_text(&calls[2].1, "user").contains("乙：我担心迁移成本。"));
+    assert!(role_text(&calls[3].1, "user").contains("甲：听了乙的顾虑后"));
+    assert_eq!(messages.iter().filter(|message| message.role == "assistant" && message.speaker_id == alpha.id).count(), 2);
+    assert_eq!(messages.iter().filter(|message| message.role == "assistant" && message.speaker_id == beta.id).count(), 2);
+}
+
+#[test]
+fn traverse_group_mentions() {
+    let members = vec![
+        ("jia".into(), "甲".into()),
+        ("jia2".into(), "甲".into()),
+        ("yi".into(), "乙".into()),
+        ("long".into(), "甲乙".into()),
+        ("crowd".into(), "所有人".into()),
+        ("longer".into(), "所有人好".into()),
+    ];
+    let all = vec!["jia", "jia2", "yi", "long", "crowd", "longer"];
+    assert_eq!(mention::reply_ids("大家好", &members), all);
+    assert_eq!(mention::reply_ids("@", &members), all);
+    assert_eq!(mention::reply_ids("@没有这个人", &members), all);
+    assert_eq!(mention::reply_ids("a@乙", &members), all);
+    assert_eq!(mention::reply_ids("@乙 看一下", &members), vec!["yi"]);
+    assert_eq!(mention::reply_ids("你好@乙", &members), vec!["yi"]);
+    assert_eq!(mention::reply_ids("＠乙", &members), vec!["yi"]);
+    assert_eq!(mention::reply_ids("@丙 @乙", &members), vec!["yi"]);
+    assert_eq!(mention::reply_ids("@乙@甲", &members), vec!["jia", "jia2", "yi"]);
+    assert_eq!(mention::reply_ids("@甲", &members), vec!["jia", "jia2"]);
+    assert_eq!(mention::reply_ids("@甲乙", &members), vec!["long"]);
+    assert_eq!(mention::reply_ids("@甲 乙", &members), vec!["jia", "jia2"]);
+    assert_eq!(mention::reply_ids("@所有人", &members), all);
+    assert_eq!(mention::reply_ids("@所有人 @乙", &members), all);
+    assert_eq!(mention::reply_ids("@所有人好", &members), vec!["longer"]);
+    assert_eq!(mention::reply_ids("", &[]), Vec::<String>::new());
+
+    let names = vec!["所有人".into(), "甲".into(), "甲".into(), "乙".into(), "甲乙".into()];
+    assert!(mention::picker("", 0, &names).is_none());
+    assert!(mention::picker("abc", 3, &names).is_none());
+    assert!(mention::picker("a@甲", 3, &names).is_none());
+    assert!(mention::picker("@甲 你", 4, &names).is_none());
+    assert!(mention::picker("@zzz", 4, &names).is_none());
+    assert!(mention::picker("@", 9, &names).is_none());
+    let open = mention::picker("@", 1, &names).unwrap();
+    assert_eq!(open.at, 0);
+    assert_eq!(open.names, vec!["所有人", "甲", "乙", "甲乙"]);
+    let typed = mention::picker("你好 @甲", 5, &names).unwrap();
+    assert_eq!(typed.at, 3);
+    assert_eq!(typed.end, 5);
+    assert_eq!(typed.names, vec!["甲", "甲乙"]);
+    assert_eq!(mention::picker("@所", 2, &names).unwrap().names, vec!["所有人"]);
+    assert_eq!(mention::picker("@", 1, &[]).unwrap().names, vec!["所有人"]);
+
+    let (text, cursor) = mention::apply("问@", 1, 2, "乙");
+    assert_eq!((text, cursor), ("问@乙 ".into(), 4));
+    let (text, cursor) = mention::apply("问@ 后面", 1, 2, "乙");
+    assert_eq!((text, cursor), ("问@乙 后面".into(), 3));
+    let (text, cursor) = mention::apply("", 9, 0, "甲");
+    assert_eq!((text, cursor), ("@甲 ".into(), 3));
+    let (text, cursor) = mention::apply("@甲乙", 0, 2, "甲乙");
+    assert_eq!((text, cursor), ("@甲乙 乙".into(), 4));
+
+    let tmp = Tmp::new();
+    let store = tmp.store();
+    let provider = providers::upsert(&store, Provider {
+        name: "本地".into(),
+        model: "test-model".into(),
+        ..Provider::from_preset(providers::presets().iter().find(|item| item.name == "Ollama").unwrap())
+    })
+    .unwrap();
+    let jia = make_bot(&store, "甲", &provider.id);
+    let yi = make_bot(&store, "乙", &provider.id);
+    let bing = make_bot(&store, "丙", "");
+    let same = make_bot(&store, "甲", &provider.id);
+    let group = group::create(&store, "点名").unwrap();
+    for id in [&jia.id, &yi.id, &bing.id, &same.id] {
+        group::add_bot(&store, &group.id, id).unwrap();
+    }
+    let everyone = vec![jia.id.clone(), yi.id.clone(), bing.id.clone(), same.id.clone()];
+    assert_eq!(group::post_user(&store, &group.id, "@乙 你好").unwrap(), vec![yi.id.clone()]);
+    assert_eq!(group::load(&store, &group.id).unwrap().last().unwrap().content, "@乙 你好");
+    assert_eq!(group::post_user(&store, &group.id, "  @乙  ").unwrap(), vec![yi.id.clone()]);
+    assert_eq!(group::load(&store, &group.id).unwrap().last().unwrap().content, "@乙");
+    assert_eq!(group::post_user(&store, &group.id, "大家好").unwrap(), everyone);
+    assert_eq!(group::post_user(&store, &group.id, "@所有人 来").unwrap(), everyone);
+    assert_eq!(group::post_user(&store, &group.id, "@甲").unwrap(), vec![jia.id.clone(), same.id.clone()]);
+    assert_eq!(
+        group::post_user(&store, &group.id, "@甲 @丙").unwrap(),
+        vec![jia.id.clone(), bing.id.clone(), same.id.clone()]
+    );
+    assert_eq!(group::post_user(&store, &group.id, "a@乙").unwrap(), everyone);
+    assert_eq!(group::post_user(&store, &group.id, "你好@乙").unwrap(), vec![yi.id.clone()]);
+    assert_eq!(group::post_user(&store, &group.id, "＠乙").unwrap(), vec![yi.id.clone()]);
+    assert_eq!(group::post_user(&store, &group.id, "@没有这个人").unwrap(), everyone);
+
+    let mut called = Vec::new();
+    drain_group(&store, &group.id, "@乙 请回", |bot_id, request| {
+        called.push(bot_id.to_string());
+        let body = request.body.clone().unwrap();
+        assert!(body.contains("用户：@乙 请回"), "{body}");
+        Ok(reply_for("ollama", "乙到"))
+    })
+    .unwrap();
+    assert_eq!(called, vec![yi.id.clone()]);
+
+    let before = group::load(&store, &group.id).unwrap().len();
+    called.clear();
+    let messages = drain_group(&store, &group.id, "@丙 你来说", |bot_id, _| {
+        called.push(bot_id.to_string());
+        Ok(reply_for("ollama", "不该出现"))
+    })
+    .unwrap();
+    assert!(called.is_empty());
+    assert_eq!(messages.len(), before + 2);
+    assert_eq!(messages[before].content, "@丙 你来说");
+    assert_eq!(messages[before + 1].role, "error");
+    assert_eq!(messages[before + 1].speaker_id, bing.id);
+    assert!(messages[before + 1].content.contains("提供方"));
+
+    group::remove_bot(&store, &group.id, &yi.id).unwrap();
+    let left = vec![jia.id.clone(), bing.id.clone(), same.id.clone()];
+    assert_eq!(group::post_user(&store, &group.id, "@乙").unwrap(), left);
+    assert_eq!(group::post_user(&store, &group.id, "@甲").unwrap(), vec![jia.id.clone(), same.id.clone()]);
 }
 
 #[test]
@@ -1110,10 +1298,27 @@ fn traverse_folder_read_and_write() {
     let shown_prompt = folder::compose("系统提示", &bot_shown);
     assert!(shown_prompt.contains("note.txt"));
     assert!(shown_prompt.contains("hello"));
+    assert!(shown_prompt.find("读取 相对路径").unwrap() < shown_prompt.find("note.txt").unwrap());
+    assert!(shown_prompt.rfind("【文件夹】").unwrap() > shown_prompt.find("note.txt").unwrap());
     assert_eq!(folder::compose("系统提示", ""), "系统提示");
+    assert_eq!(folder::nudge("看看"), format!("看看\n\n{}", folder::NUDGE));
+    assert_eq!(folder::nudge(&format!("看看\n\n{}", folder::NUDGE)), format!("看看\n\n{}", folder::NUDGE));
     let nested = folder::round(&bot_shown, "写入 sub/dir/new.txt\n<<<\nnested\n>>>\n写好了").unwrap();
     assert_eq!(nested, folder::Round::Done("写好了".into()));
     assert_eq!(std::fs::read(bot_dir.join("sub").join("dir").join("new.txt")).unwrap(), b"nested");
+    let fancy = folder::round(&bot_shown, "**写入** `intro.md`\n\n<<<\n你好\n>>>\n写好了").unwrap();
+    assert_eq!(fancy, folder::Round::Done("写好了".into()));
+    assert_eq!(std::fs::read(bot_dir.join("intro.md")).unwrap(), "你好".as_bytes());
+    let fenced = folder::round(&bot_shown, "1. 写入 fenced.txt\n```txt\n第一行\n第二行\n```\n完成").unwrap();
+    assert_eq!(fenced, folder::Round::Done("完成".into()));
+    assert_eq!(std::fs::read(bot_dir.join("fenced.txt")).unwrap(), "第一行\n第二行".as_bytes());
+    let quoted = folder::round(&bot_shown, "写入 「spaced name.txt」\n<<<\nq\n>>>").unwrap();
+    assert_eq!(quoted, folder::Round::Done("已写入 spaced name.txt".into()));
+    assert_eq!(std::fs::read(bot_dir.join("spaced name.txt")).unwrap(), b"q");
+    let read_md = folder::round(&bot_shown, "> 读取 note.txt").unwrap();
+    assert!(matches!(read_md, folder::Round::Continue(ref note) if note.contains("hello")));
+    let explained = folder::round(&bot_shown, "我没有写入工具。标记要写成一行，不会单独执行。").unwrap();
+    assert_eq!(explained, folder::Round::Done("我没有写入工具。标记要写成一行，不会单独执行。".into()));
     let escaped = folder::round(&bot_shown, "写入 ../out.txt\n<<<\nno\n>>>").unwrap();
     assert!(matches!(escaped, folder::Round::Continue(ref note) if note.contains("超出")));
     assert!(!tmp.path.join("out.txt").exists());
@@ -1136,6 +1341,9 @@ fn traverse_folder_read_and_write() {
         assert!(body.contains("note.txt"));
         if calls == 1 {
             assert!(body.contains("hello"));
+            assert!(body.contains("read_file"));
+            assert!(!body.contains("【文件夹】"));
+            assert!(body.contains("看看文件"));
             Ok(reply_for("ollama", "读取 note.txt\n我看看"))
         } else {
             assert!(body.contains("文件 note.txt"));
@@ -1145,7 +1353,9 @@ fn traverse_folder_read_and_write() {
     .unwrap();
     assert_eq!(calls, 2);
     assert_eq!(messages.last().unwrap().content, "文件里是 hello");
+    assert_eq!(messages.iter().find(|message| message.role == "user").unwrap().content, "看看文件");
     assert!(messages.iter().all(|message| !message.content.contains("<<<")));
+    assert!(messages.iter().all(|message| !message.content.contains("【文件夹】")));
     let messages = chat::dispatch(&store, &bot.id, "写下来", |request| {
         let body = request.body.clone().unwrap();
         assert!(body.contains("看看文件"));
@@ -1160,11 +1370,11 @@ fn traverse_folder_read_and_write() {
     std::fs::create_dir(&group_dir).unwrap();
     let group_shown = folder::clean_root(&group_dir.display().to_string()).unwrap();
     let group = group::create(&store, "原来").unwrap();
-    assert!(group::save_settings(&store, &group.id, "新名字", "相对").unwrap_err().contains("绝对路径"));
-    assert!(group::save_settings(&store, &group.id, "别的", &file.display().to_string()).unwrap_err().contains("已有"));
+    assert!(group::save_settings(&store, &group.id, "新名字", "相对", "").unwrap_err().contains("绝对路径"));
+    assert!(group::save_settings(&store, &group.id, "别的", &file.display().to_string(), "").unwrap_err().contains("已有"));
     assert_eq!(group::get(&store, &group.id).unwrap().name, "原来");
     assert!(group::get(&store, &group.id).unwrap().folder.is_empty());
-    let saved = group::save_settings(&store, &group.id, " 讨论 ", &format!("  {group_shown}  ")).unwrap();
+    let saved = group::save_settings(&store, &group.id, " 讨论 ", &format!("  {group_shown}  "), "").unwrap();
     assert_eq!(saved.name, "讨论");
     assert_eq!(saved.folder, group_shown);
     let renamed = group::rename(&store, &group.id, "又改了").unwrap();
@@ -1217,7 +1427,7 @@ fn traverse_pick_folder_path() {
 
 #[test]
 fn traverse_image_speech_and_video() {
-    assert_eq!(providers::TASKS, ["chat", "image", "speech", "video"]);
+    assert_eq!(providers::TASKS, ["chat", "image", "speech", "video", "search"]);
     assert_eq!(providers::task_of("").unwrap(), "chat");
     assert_eq!(providers::task_of(" image ").unwrap(), "image");
     assert!(providers::task_of("nope").unwrap_err().contains("不支持的用途"));
@@ -1231,6 +1441,9 @@ fn traverse_image_speech_and_video() {
     assert!(!providers::supports_task("anthropic", "image"));
     assert!(!providers::supports_task("ollama", "speech"));
     assert!(providers::supports_task("ollama", "chat"));
+    assert!(providers::supports_task("brave", "search"));
+    assert!(!providers::supports_task("openai", "search"));
+    assert_eq!(providers::task_label("search"), "搜索");
 
     let old: Provider = serde_json::from_str(
         r#"{"id":"old-provider","name":"旧","kind":"openai","baseUrl":"https://api.openai.com/v1"}"#,
@@ -1533,7 +1746,8 @@ fn traverse_image_speech_and_video() {
         assert!(body.contains("gpt-image-1"));
         assert!(!body.contains("response_format"));
         assert!(!body.contains("UNIQUE_FOLDER_MARKER"));
-        assert!(!body.contains("你可以读取和写入文件夹"));
+        assert!(!body.contains("读取 相对路径"));
+        assert!(!body.contains("【文件夹】"));
         Ok(HttpResponse::text(200, serde_json::json!({"data":[{"b64_json": encoded}]}).to_string()))
     })
     .unwrap();
@@ -1697,7 +1911,7 @@ fn traverse_reply_usage() {
     let (text, spent) = providers::complete_turns(
         &named_model("anthropic", "m"),
         "",
-        vec![Turn { role: "user".into(), content: "看一下".into() }],
+        vec![Turn::text("user", "看一下")],
         root.to_str().unwrap(),
         |_| {
             calls += 1;
@@ -1716,7 +1930,7 @@ fn traverse_reply_usage() {
     let (text, spent) = providers::complete_turns(
         &named_model("openai", "m"),
         "",
-        vec![Turn { role: "user".into(), content: "嗨".into() }],
+        vec![Turn::text("user", "嗨")],
         "",
         |_| Ok(reply_for("openai", "无")),
     )
@@ -1802,6 +2016,13 @@ fn drain_group(
                             outcome.input_tokens,
                             outcome.output_tokens,
                         )?;
+                        let mut next = group::followup_ids(store, group_id, &bot_id, &outcome.text)?;
+                        for queued in queue {
+                            if !next.contains(&queued) {
+                                next.push(queued);
+                            }
+                        }
+                        queue = next;
                     }
                     Err(err) => {
                         group::commit_error(store, group_id, &bot_id, &err)?;
@@ -1929,4 +2150,692 @@ fn serve_bytes(status: u16, body: &[u8]) -> String {
         let _ = stream.flush();
     });
     format!("http://{addr}")
+}
+
+#[test]
+fn traverse_tool_call_loop_and_cap() {
+    let root = std::env::temp_dir().join(format!("localbot-tools-{}", store::new_id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("note.txt"), "hello").unwrap();
+    let session = Session {
+        root: root.display().to_string(),
+        search: None,
+        terminal: String::new(),
+        mcp: false,
+        mcp_tools: Vec::new(),
+        note: String::new(),
+    };
+    let specs = tools::definitions(&session);
+    assert!(specs.iter().any(|tool| tool.name == "read_file"));
+    assert!(specs.iter().any(|tool| tool.name == "write_file"));
+    assert!(!specs.iter().any(|tool| tool.name == "terminal"));
+    let provider = named_model("openai", "m");
+    let request = providers::build_chat_with(&provider, "系统", &[Turn::text("user", "看")], &specs).unwrap();
+    let body = request.body.unwrap();
+    assert!(body.contains("read_file"));
+    assert!(!body.contains("【文件夹】"));
+    let reply = providers::parse_model_reply(
+        "openai",
+        200,
+        r#"{"choices":[{"message":{"content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"note.txt\"}"}}]}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(reply.calls[0].name, "read_file");
+    let anthropic = providers::parse_model_reply(
+        "anthropic",
+        200,
+        r#"{"content":[{"type":"tool_use","id":"a1","name":"read_file","input":{"path":"note.txt"}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(anthropic.calls[0].arguments, r#"{"path":"note.txt"}"#);
+    let gemini = providers::parse_model_reply(
+        "gemini",
+        200,
+        r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read_file","args":{"path":"note.txt"}}}]}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(gemini.calls[0].name, "read_file");
+    let mut calls = 0;
+    let (text, _) = tools::run(
+        &provider,
+        "",
+        vec![Turn::text("user", "看")],
+        &session,
+        |_| {
+            calls += 1;
+            let body = if calls == 1 {
+                r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"note.txt\"}"}}]}}]}"#
+            } else {
+                r#"{"choices":[{"message":{"content":"看完了"}}]}"#
+            };
+            Ok(HttpResponse::text(200, body))
+        },
+        |_| {},
+        |_| Permit::Allow,
+    )
+    .unwrap();
+    assert_eq!(calls, 2);
+    assert_eq!(text, "看完了");
+    let err = tools::run(
+        &provider,
+        "",
+        vec![Turn::text("user", "多")],
+        &session,
+        |_| {
+            Ok(HttpResponse::text(
+                200,
+                r#"{"choices":[{"message":{"tool_calls":[{"id":"1","function":{"name":"read_file","arguments":"{\"path\":\"a\"}"}},{"id":"2","function":{"name":"read_file","arguments":"{\"path\":\"b\"}"}},{"id":"3","function":{"name":"read_file","arguments":"{\"path\":\"c\"}"}},{"id":"4","function":{"name":"read_file","arguments":"{\"path\":\"d\"}"}},{"id":"5","function":{"name":"read_file","arguments":"{\"path\":\"e\"}"}}]}}]}"#,
+            ))
+        },
+        |_| {},
+        |_| Permit::Allow,
+    )
+    .unwrap_err();
+    assert!(err.contains("工具调用次数过多"), "{err}");
+    let mut rounds = 0;
+    let err = tools::run(
+        &provider,
+        "",
+        vec![Turn::text("user", "循环")],
+        &session,
+        |_| {
+            rounds += 1;
+            Ok(HttpResponse::text(200, r#"{"choices":[{"message":{"content":"读取 note.txt"}}]}"#))
+        },
+        |_| {},
+        |_| Permit::Allow,
+    )
+    .unwrap_err();
+    assert_eq!(rounds, 8);
+    assert!(err.contains("工具调用次数过多"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn traverse_search_vendors_and_fetch() {
+    for (name, kind, base) in search::presets() {
+        let preset = providers::presets().iter().find(|item| item.name == name).unwrap();
+        assert_eq!(preset.kind, kind);
+        assert_eq!(preset.base_url, base);
+        assert_eq!(preset.task, "search");
+    }
+    let samples = [
+        (
+            "brave",
+            r#"{"web":{"results":[{"title":"标题","url":"https://example.com","description":"摘要"}]}}"#,
+            "X-Subscription-Token",
+        ),
+        ("tavily", r#"{"results":[{"title":"标题","url":"https://example.com","content":"摘要"}]}"#, "content-type"),
+        ("searxng", r#"{"results":[{"title":"标题","url":"https://example.com","content":"摘要"}]}"#, ""),
+    ];
+    for (kind, body, header_name) in samples {
+        let mut provider = named_model(kind, "");
+        provider.api_key = "secret".into();
+        provider.task = "search".into();
+        let mut seen = String::new();
+        let text = search::query(&provider, "天气", |request| {
+            seen = format!("{} {}", request.method, request.url);
+            if !header_name.is_empty() {
+                assert!(request.headers.iter().any(|(key, _)| key.eq_ignore_ascii_case(header_name)));
+            }
+            if kind == "searxng" {
+                assert!(request.url.contains("key=secret"));
+            }
+            Ok(HttpResponse::typed(200, "application/json", body))
+        })
+        .unwrap();
+        assert!(text.contains("标题"), "{seen} {text}");
+        assert!(text.contains("https://example.com"));
+        search::probe(&provider, |_| Ok(HttpResponse::typed(200, "application/json", body))).unwrap();
+    }
+    let empty = search::query(&named_model("brave", ""), "没有", |_| {
+        Ok(HttpResponse::text(200, r#"{"web":{"results":[]}}"#))
+    })
+    .unwrap();
+    assert_eq!(empty, "没有搜索结果");
+    assert!(search::fetch("ftp://example.com", |_| unreachable!()).unwrap_err().contains("http"));
+    let page = search::fetch("https://example.com", |request| {
+        assert_eq!(request.redirects, 3);
+        assert_eq!(request.timeout_secs, 20);
+        Ok(HttpResponse::typed(200, "text/html", "<p>你好</p><script>no</script>"))
+    })
+    .unwrap();
+    assert!(page.contains("你好"));
+    assert!(!page.contains("no"));
+    assert!(search::fetch("https://example.com/a.bin", |_| Ok(HttpResponse::typed(200, "application/octet-stream", "x")))
+        .unwrap_err()
+        .contains("不是文本"));
+}
+
+#[test]
+fn traverse_documents_attach_and_old_json() {
+    let (text, images) = documents::present("看这个", &["笔记.txt".into()], &[("笔记.txt", "正文".as_bytes())], true);
+    assert!(text.contains("【文件 笔记.txt】"));
+    assert!(text.contains("正文"));
+    assert!(images.is_empty());
+    let (old, none) = documents::present("看这个", &["笔记.txt".into()], &[], false);
+    assert!(old.contains("当时附了文件 笔记.txt"));
+    assert!(none.is_empty());
+    assert!(documents::accept("a.exe", 10).is_err());
+    assert!(documents::accept("a.txt", 9 * 1024 * 1024).unwrap_err().contains("8MB"));
+    let png = [
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x01, 0x73, 0x52, 0x47, 0x42, 0x00, 0xAE, 0xCE, 0x1C, 0xE9, 0x00, 0x00,
+        0x00, 0x04, 0x67, 0x41, 0x4D, 0x41, 0x00, 0x00, 0xB1, 0x8F, 0x0B, 0xFC, 0x61, 0x05, 0x00, 0x00, 0x00, 0x09, 0x70, 0x48, 0x59, 0x73, 0x00, 0x00,
+        0x0E, 0xC3, 0x00, 0x00, 0x0E, 0xC3, 0x01, 0xC7, 0x6F, 0xA8, 0x64, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x18, 0x57, 0x63, 0xF8, 0xCF,
+        0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0xA6, 0x5C, 0x9B, 0x5D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    match documents::read_known("dot.png", &png).unwrap() {
+        documents::Extracted::Image { note, part } => {
+            assert!(note.contains("宽 1"));
+            assert!(note.contains("高 1"));
+            assert_eq!(part.media_type, "image/png");
+            assert!(!part.data.is_empty());
+        }
+        other => panic!("应该是图片 {other:?}"),
+    }
+    let xml = "<w:p><w:t>你好</w:t></w:p>";
+    let docx = stored_zip("word/document.xml", xml.as_bytes());
+    match documents::read_known("a.docx", &docx).unwrap() {
+        documents::Extracted::Text(body) => assert!(body.contains("你好"), "{body}"),
+        other => panic!("应该是文字 {other:?}"),
+    }
+    assert!(documents::read_known("a.pdf", b"not a pdf").is_err());
+    let plain = documents::html_to_text("<div>甲</div><style>hide</style><p>乙</p>");
+    assert!(plain.contains("甲"));
+    assert!(plain.contains("乙"));
+    assert!(!plain.contains("hide"));
+    let bot: Bot = serde_json::from_str(r#"{"id":"a","name":"旧"}"#).unwrap();
+    assert!(!bot.search);
+    assert!(bot.terminal.is_empty());
+    assert!(!bot.mcp);
+    let group: Group = serde_json::from_str(r#"{"id":"g","name":"旧群"}"#).unwrap();
+    assert!(group.terminal.is_empty());
+    assert!(group.folder.is_empty());
+    let message: chat::Message = serde_json::from_str(r#"{"role":"user","content":"旧"}"#).unwrap();
+    assert!(message.attachments.is_empty());
+    assert!(terminal::normalize("nope").unwrap_err().contains("终端权限无效"));
+    assert_eq!(terminal::normalize("off").unwrap(), "");
+    assert_eq!(terminal::normalize("allow").unwrap(), "allow");
+}
+
+#[test]
+fn traverse_terminal_permission_and_timeout() {
+    let root = std::env::temp_dir().join(format!("localbot-term-{}", store::new_id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let provider = named_model("openai", "m");
+    let call = r#"{"choices":[{"message":{"tool_calls":[{"id":"t1","function":{"name":"terminal","arguments":"{\"command\":\"Write-Output hi\"}"}}]}}]}"#;
+    let mut asked = false;
+    let allow = session_at(&root, "allow");
+    assert!(tools::definitions(&allow).iter().any(|tool| tool.name == "terminal"));
+    let steps = std::sync::atomic::AtomicUsize::new(0);
+    let (text, _) = tools::run(
+        &provider,
+        "",
+        vec![Turn::text("user", "跑")],
+        &allow,
+        |_| {
+            let n = steps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let body = if n == 0 { call } else { r#"{"choices":[{"message":{"content":"好了"}}]}"# };
+            Ok(HttpResponse::text(200, body))
+        },
+        |_| {},
+        |_| {
+            asked = true;
+            Permit::Deny
+        },
+    )
+    .unwrap();
+    assert!(!asked, "直接允许不能询问");
+    assert_eq!(text, "好了");
+    let mut denied = false;
+    let ask = session_at(&root, "ask");
+    let steps = std::sync::atomic::AtomicUsize::new(0);
+    let (text, _) = tools::run(
+        &provider,
+        "",
+        vec![Turn::text("user", "跑")],
+        &ask,
+        |_| {
+            let n = steps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let body = if n == 0 {
+                r#"{"choices":[{"message":{"tool_calls":[{"id":"t2","function":{"name":"terminal","arguments":"{\"command\":\"Write-Output no\"}"}}]}}]}"#
+            } else {
+                r#"{"choices":[{"message":{"content":"拒绝后继续"}}]}"#
+            };
+            Ok(HttpResponse::text(200, body))
+        },
+        |_| {},
+        |command| {
+            assert!(command.contains("Write-Output"));
+            denied = true;
+            Permit::Deny
+        },
+    )
+    .unwrap();
+    assert!(denied);
+    assert_eq!(text, "拒绝后继续");
+    let off = session_at(&root, "");
+    assert!(!tools::definitions(&off).iter().any(|tool| tool.name == "terminal"));
+    let timed = terminal::run_for(root.to_str().unwrap(), "Start-Sleep -Seconds 30", Duration::from_millis(300)).unwrap();
+    assert!(timed.contains("超时"), "{timed}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn traverse_mcp_echo_and_chat_hides_tool_turns() {
+    let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("debug")
+        .join("mcp-fixture.exe");
+    assert!(bin.exists(), "缺少 {}", bin.display());
+    let server = Server {
+        id: "fixture".into(),
+        name: "回声".into(),
+        command: bin.display().to_string(),
+        args: Vec::new(),
+        env: std::collections::BTreeMap::new(),
+        enabled: true,
+    };
+    let (exposed, note) = mcp::catalog(&[server]);
+    assert!(note.is_empty(), "{note}");
+    let name = exposed.iter().find(|tool| tool.name.contains("echo")).unwrap().name.clone();
+    let echoed = mcp::invoke(&name, &serde_json::json!({"text": "你好"}));
+    assert_eq!(echoed, "你好");
+    mcp::shutdown();
+
+    let tmp = Tmp::new();
+    let store = tmp.store();
+    let root = tmp.path.join("box");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("note.txt"), "hello").unwrap();
+    let provider = providers::upsert(
+        &store,
+        Provider {
+            name: "工具".into(),
+            model: "m".into(),
+            ..Provider::draft("openai")
+        },
+    )
+    .unwrap();
+    let search = providers::upsert(
+        &store,
+        Provider {
+            name: "搜索".into(),
+            kind: "brave".into(),
+            task: "search".into(),
+            base_url: "https://api.search.brave.com".into(),
+            api_key: "k".into(),
+            ..Provider::draft("brave")
+        },
+    )
+    .unwrap();
+    let bot = bots::upsert(
+        &store,
+        Bot {
+            name: "工具 Bot".into(),
+            provider_id: provider.id.clone(),
+            model: "m".into(),
+            folder: root.display().to_string(),
+            search: true,
+            search_provider_id: search.id.clone(),
+            terminal: "allow".into(),
+            mcp: false,
+            ..Bot::draft()
+        },
+    )
+    .unwrap();
+    let mut n = 0;
+    let messages = chat::dispatch(&store, &bot.id, "看文件", |_| {
+        n += 1;
+        let body = if n == 1 {
+            r#"{"choices":[{"message":{"tool_calls":[{"id":"c1","function":{"name":"read_file","arguments":"{\"path\":\"note.txt\"}"}}]}}]}"#
+        } else {
+            r#"{"choices":[{"message":{"content":"文件里是 hello"}}]}"#
+        };
+        Ok(HttpResponse::text(200, body))
+    })
+    .unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1].content, "文件里是 hello");
+    assert!(messages.iter().all(|message| message.role != "tool"));
+    let raw = std::fs::read_to_string(tmp.path.join(format!("chats/{}.json", bot.id))).unwrap();
+    assert!(!raw.contains("\"role\": \"tool\""));
+    assert!(!raw.contains("tool_call"));
+
+    let group = group::create(&store, "工具群").unwrap();
+    group::save_settings(&store, &group.id, "工具群", root.to_str().unwrap(), "").unwrap();
+    group::add_bot(&store, &group.id, &bot.id).unwrap();
+    let mut bodies = Vec::new();
+    let _ = drain_group(&store, &group.id, "群里看", |_, request| {
+        bodies.push(request.body.clone().unwrap_or_default());
+        Ok(reply_for("openai", "群里好"))
+    })
+    .unwrap();
+    assert!(bodies[0].contains("web_search"), "{}", bodies[0]);
+    assert!(!bodies[0].contains("\"name\":\"terminal\""), "{}", bodies[0]);
+    group::save_settings(&store, &group.id, "工具群", root.to_str().unwrap(), "allow").unwrap();
+    let quiet = bots::upsert(
+        &store,
+        Bot {
+            search: false,
+            terminal: String::new(),
+            ..bot.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(quiet.id, bot.id);
+    let mut bodies = Vec::new();
+    let _ = drain_group(&store, &group.id, "再看", |_, request| {
+        bodies.push(request.body.clone().unwrap_or_default());
+        Ok(reply_for("openai", "可以"))
+    })
+    .unwrap();
+    assert!(bodies[0].contains("\"name\":\"terminal\"") || bodies[0].contains("\"terminal\""), "{}", bodies[0]);
+    assert!(!bodies[0].contains("web_search"), "{}", bodies[0]);
+}
+
+fn session_at(root: &std::path::Path, terminal: &str) -> Session {
+    Session {
+        root: root.display().to_string(),
+        search: None,
+        terminal: terminal.into(),
+        mcp: false,
+        mcp_tools: Vec::new(),
+        note: String::new(),
+    }
+}
+
+fn stored_zip(name: &str, data: &[u8]) -> Vec<u8> {
+    fn u16(value: u16) -> [u8; 2] {
+        value.to_le_bytes()
+    }
+    fn u32(value: u32) -> [u8; 4] {
+        value.to_le_bytes()
+    }
+    let crc = crc32(data);
+    let name = name.as_bytes();
+    let mut local = Vec::new();
+    local.extend_from_slice(&u32(0x0403_4b50));
+    local.extend_from_slice(&u16(20));
+    local.extend_from_slice(&u16(0));
+    local.extend_from_slice(&u16(0));
+    local.extend_from_slice(&u16(0));
+    local.extend_from_slice(&u16(0));
+    local.extend_from_slice(&u32(crc));
+    local.extend_from_slice(&u32(data.len() as u32));
+    local.extend_from_slice(&u32(data.len() as u32));
+    local.extend_from_slice(&u16(name.len() as u16));
+    local.extend_from_slice(&u16(0));
+    local.extend_from_slice(name);
+    local.extend_from_slice(data);
+    let mut central = Vec::new();
+    central.extend_from_slice(&u32(0x0201_4b50));
+    central.extend_from_slice(&u16(20));
+    central.extend_from_slice(&u16(20));
+    central.extend_from_slice(&u16(0));
+    central.extend_from_slice(&u16(0));
+    central.extend_from_slice(&u16(0));
+    central.extend_from_slice(&u16(0));
+    central.extend_from_slice(&u32(crc));
+    central.extend_from_slice(&u32(data.len() as u32));
+    central.extend_from_slice(&u32(data.len() as u32));
+    central.extend_from_slice(&u16(name.len() as u16));
+    central.extend_from_slice(&u16(0));
+    central.extend_from_slice(&u16(0));
+    central.extend_from_slice(&u16(0));
+    central.extend_from_slice(&u16(0));
+    central.extend_from_slice(&u32(0));
+    central.extend_from_slice(&u32(0));
+    central.extend_from_slice(name);
+    let mut end = Vec::new();
+    end.extend_from_slice(&u32(0x0605_4b50));
+    end.extend_from_slice(&u16(0));
+    end.extend_from_slice(&u16(0));
+    end.extend_from_slice(&u16(1));
+    end.extend_from_slice(&u16(1));
+    end.extend_from_slice(&u32(central.len() as u32));
+    end.extend_from_slice(&u32(local.len() as u32));
+    end.extend_from_slice(&u16(0));
+    local.extend(central);
+    local.extend(end);
+    local
+}
+
+#[test]
+fn traverse_triggers() {
+    for (kind, label) in trigger::event_kinds() {
+        assert_eq!(trigger::event_label(kind), *label);
+        assert!(!label.is_empty());
+        let event = trigger::blank_event(kind).expect(kind);
+        assert_eq!(trigger::event_kind(&event), *kind);
+        let encoded = serde_json::to_string(&event).unwrap();
+        assert!(encoded.contains(&format!("\"kind\":\"{kind}\"")), "{encoded}");
+        assert_eq!(serde_json::from_str::<Event>(&encoded).unwrap(), event);
+    }
+    for (kind, label) in trigger::action_kinds() {
+        assert_eq!(trigger::action_label(kind), *label);
+        assert!(!label.is_empty());
+        let action = trigger::blank_action(kind).expect(kind);
+        assert_eq!(trigger::action_kind(&action), *kind);
+        assert!(action.text().is_empty());
+        assert!(action.target().is_empty());
+        let encoded = serde_json::to_string(&action).unwrap();
+        assert!(encoded.contains(&format!("\"kind\":\"{kind}\"")), "{encoded}");
+        assert_eq!(serde_json::from_str::<Action>(&encoded).unwrap(), action);
+    }
+    assert!(trigger::blank_event("nope").is_none());
+    assert!(trigger::blank_action("nope").is_none());
+    assert_eq!(trigger::event_label("nope"), "未知");
+    assert_eq!(trigger::action_label("nope"), "未知");
+    assert!(serde_json::from_str::<Event>(r#"{"kind":"later"}"#).is_err());
+    assert!(serde_json::from_str::<Action>(r#"{"kind":"later"}"#).is_err());
+
+    let mut event = Event::LocalTime { hour: 3, minute: 4 };
+    assert!(trigger::set_event_kind(&mut event, "localTime"));
+    assert_eq!(event, Event::LocalTime { hour: 3, minute: 4 });
+    assert!(trigger::set_event_kind(&mut event, "countdown"));
+    assert_eq!(event, Event::Countdown { seconds: 60 });
+    assert!(!trigger::set_event_kind(&mut event, "nope"));
+    assert_eq!(event, Event::Countdown { seconds: 60 });
+
+    let now = Moment { unix: 1_700_000_000, year: 2026, month: 11, day: 2, hour: 8, minute: 0 };
+    assert_eq!(now.date_key(), "2026-11-02");
+    let clock = trigger::local_now();
+    assert!(clock.unix > 1_700_000_000);
+    assert!((1..=12).contains(&clock.month));
+    assert!((1..=31).contains(&clock.day));
+    assert!(clock.hour <= 23 && clock.minute <= 59);
+    assert_eq!(clock.date_key().len(), 10);
+
+    let tmp = Tmp::new();
+    let store = tmp.store();
+    assert!(trigger::list(&store).unwrap().is_empty());
+    assert_eq!(trigger::wake_after(&[]), None);
+    let bot = bots::upsert(&store, Bot { name: "助手".into(), ..Bot::draft() }).unwrap();
+    let group = group::create(&store, "一组").unwrap();
+
+    let mut action = Action::TalkToBot { bot_id: bot.id.clone(), text: "你好".into() };
+    assert_eq!(action.text(), "你好");
+    *action.text_mut() = "你好呀".into();
+    assert!(trigger::set_action_kind(&mut action, "talkToBot"));
+    assert_eq!(action.target(), bot.id);
+    assert!(trigger::set_action_kind(&mut action, "talkInGroup"));
+    assert_eq!(action.text(), "你好呀");
+    assert!(action.target().is_empty());
+    action.set_target(group.id.clone());
+    assert_eq!(action.target(), group.id);
+    assert!(!trigger::set_action_kind(&mut action, "nope"));
+    assert_eq!(action.text(), "你好呀");
+
+    let mut daily = trigger::draft();
+    daily.name = "早报".into();
+    daily.event = Event::LocalTime { hour: 8, minute: 0 };
+    daily.action = Action::TalkToBot { bot_id: bot.id.clone(), text: " 早上好 ".into() };
+    let saved = trigger::upsert(&store, daily, None, now).unwrap();
+    assert!(store::is_safe_id(&saved.id));
+    assert_eq!(saved.action.text(), "早上好");
+    assert!(saved.enabled);
+    assert!(saved.fired_on.is_empty());
+    assert_eq!(trigger::summary(&saved, now), "每天 08:00");
+    assert!(trigger::countdown_left(&saved, now).is_none());
+
+    let mut rows = trigger::list(&store).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(trigger::is_due(&rows[0], now));
+    assert!(!trigger::is_due(&rows[0], Moment { minute: 1, ..now }));
+    assert!(trigger::tick(&mut rows, now));
+    assert!(rows[0].pending);
+    assert_eq!(rows[0].fired_on, "2026-11-02");
+    assert_eq!(trigger::summary(&rows[0], now), "即将说话");
+    assert_eq!(trigger::pending_ids(&rows), vec![saved.id.clone()]);
+    assert_eq!(trigger::wake_after(&rows), Some(1));
+    assert!(!trigger::tick(&mut rows, now));
+    let tomorrow = Moment { unix: now.unix + 86_400, day: 3, ..now };
+    assert!(!trigger::is_due(&rows[0], tomorrow));
+    assert!(trigger::clear_pending(&mut rows, &saved.id));
+    assert!(!trigger::clear_pending(&mut rows, &saved.id));
+    assert!(!trigger::clear_pending(&mut rows, "missing-id"));
+    assert!(trigger::is_due(&rows[0], tomorrow));
+    assert!(!trigger::is_due(&rows[0], Moment { hour: 9, ..tomorrow }));
+    rows[0].enabled = false;
+    assert!(!trigger::is_due(&rows[0], tomorrow));
+    assert_eq!(trigger::summary(&rows[0], tomorrow), "已关闭");
+    rows[0].enabled = true;
+    rows[0].event = Event::LocalTime { hour: 24, minute: 0 };
+    assert!(!trigger::is_due(&rows[0], Moment { hour: 24, ..tomorrow }));
+
+    trigger::save(&store, &rows).unwrap();
+    let body = std::fs::read_to_string(tmp.path.join("triggers.json")).unwrap();
+    assert!(body.contains("\"kind\": \"localTime\""), "{body}");
+    assert!(body.contains("\"botId\""), "{body}");
+    assert!(body.contains("firedOn"), "{body}");
+
+    let mut later = trigger::draft();
+    later.name = "稍后".into();
+    later.event = Event::Countdown { seconds: 30 };
+    later.action = Action::TalkInGroup { group_id: group.id.clone(), text: "集合".into() };
+    let armed = trigger::upsert(&store, later, None, now).unwrap();
+    assert_eq!(armed.armed_at, now.unix);
+    assert!(!trigger::is_due(&armed, Moment { unix: now.unix + 29, ..now }));
+    assert!(trigger::is_due(&armed, Moment { unix: now.unix + 30, ..now }));
+    assert_eq!(trigger::countdown_left(&armed, now), Some(30));
+    assert_eq!(trigger::summary(&armed, now), "还剩 30 秒");
+    let mut waiting = vec![armed.clone()];
+    waiting[0].armed_at = 0;
+    assert!(trigger::tick(&mut waiting, Moment { unix: 50, ..now }));
+    assert_eq!(waiting[0].armed_at, 50);
+    assert!(!waiting[0].pending);
+    let mut due = vec![armed.clone()];
+    assert!(!trigger::tick(&mut due, Moment { unix: now.unix + 29, ..now }));
+    assert!(trigger::tick(&mut due, Moment { unix: now.unix + 30, ..now }));
+    assert!(due[0].pending && due[0].fired && !due[0].enabled);
+    assert!(!trigger::is_due(&due[0], Moment { unix: now.unix + 100, ..now }));
+    assert_eq!(trigger::summary(&due[0], now), "即将说话");
+    trigger::save(&store, &due).unwrap();
+    assert!(trigger::clear_pending(&mut due, &armed.id));
+    assert_eq!(trigger::summary(&due[0], now), "已关闭");
+
+    let mut edited = due[0].clone();
+    edited.action = Action::TalkInGroup { group_id: group.id.clone(), text: "改了".into() };
+    let kept = trigger::upsert(&store, edited, Some(&due[0]), now).unwrap();
+    assert_eq!(kept.armed_at, now.unix);
+    assert!(kept.fired && !kept.enabled);
+    assert_eq!(kept.action.text(), "改了");
+
+    let mut again = kept.clone();
+    again.enabled = true;
+    let restarted = trigger::upsert(&store, again, Some(&kept), Moment { unix: now.unix + 100, ..now }).unwrap();
+    assert_eq!(restarted.armed_at, now.unix + 100);
+    assert!(restarted.enabled && !restarted.fired && !restarted.pending);
+
+    let mut shorter = restarted.clone();
+    shorter.event = Event::Countdown { seconds: 10 };
+    let reset = trigger::upsert(&store, shorter, Some(&restarted), Moment { unix: now.unix + 200, ..now }).unwrap();
+    assert_eq!(reset.armed_at, now.unix + 200);
+    assert_eq!(trigger::summary(&reset, Moment { unix: now.unix + 200, ..now }), "还剩 10 秒");
+
+    let mut off = reset.clone();
+    off.enabled = false;
+    let stopped = trigger::upsert(&store, off, Some(&reset), now).unwrap();
+    assert_eq!(stopped.armed_at, 0);
+    assert!(!stopped.pending);
+    assert_eq!(trigger::wake_after(&[stopped.clone()]), None);
+    let mut daily_only = stopped.clone();
+    daily_only.enabled = true;
+    daily_only.event = Event::LocalTime { hour: 9, minute: 0 };
+    daily_only.fired = false;
+    assert_eq!(trigger::wake_after(&[daily_only]), Some(15));
+
+    let mut unarmed = reset.clone();
+    unarmed.armed_at = 0;
+    unarmed.fired = false;
+    unarmed.enabled = true;
+    unarmed.pending = false;
+    assert_eq!(trigger::summary(&unarmed, now), "10 秒后");
+    assert!(trigger::countdown_left(&unarmed, now).is_none());
+    let mut never = unarmed.clone();
+    never.event = Event::Countdown { seconds: 0 };
+    assert!(!trigger::is_due(&never, now));
+
+    for (name, event, action, needle) in [
+        ("", Event::LocalTime { hour: 1, minute: 2 }, Action::TalkToBot { bot_id: bot.id.clone(), text: "a".into() }, "名字"),
+        ("好", Event::LocalTime { hour: 24, minute: 0 }, Action::TalkToBot { bot_id: bot.id.clone(), text: "a".into() }, "时间"),
+        ("好", Event::LocalTime { hour: 1, minute: 60 }, Action::TalkToBot { bot_id: bot.id.clone(), text: "a".into() }, "时间"),
+        ("好", Event::Countdown { seconds: 0 }, Action::TalkToBot { bot_id: bot.id.clone(), text: "a".into() }, "倒计时"),
+        ("好", Event::Countdown { seconds: trigger::MAX_SECONDS + 1 }, Action::TalkToBot { bot_id: bot.id.clone(), text: "a".into() }, "倒计时"),
+        ("好", Event::LocalTime { hour: 1, minute: 2 }, Action::TalkToBot { bot_id: bot.id.clone(), text: "  ".into() }, "要说的话"),
+        ("好", Event::LocalTime { hour: 1, minute: 2 }, Action::TalkToBot { bot_id: String::new(), text: "a".into() }, "Bot"),
+        ("好", Event::LocalTime { hour: 1, minute: 2 }, Action::TalkToBot { bot_id: "missing-bot".into(), text: "a".into() }, "不存在"),
+        ("好", Event::LocalTime { hour: 1, minute: 2 }, Action::TalkInGroup { group_id: String::new(), text: "a".into() }, "群组"),
+        ("好", Event::LocalTime { hour: 1, minute: 2 }, Action::TalkInGroup { group_id: "missing-group".into(), text: "a".into() }, "不存在"),
+    ] {
+        let mut item = trigger::draft();
+        item.name = name.into();
+        item.event = event;
+        item.action = action;
+        let err = trigger::upsert(&store, item, None, now).unwrap_err();
+        assert!(err.contains(needle), "{err} / {needle}");
+    }
+    let mut huge = trigger::draft();
+    huge.name = "好".into();
+    huge.action = Action::TalkToBot { bot_id: bot.id.clone(), text: "字".repeat(100_001) };
+    assert!(trigger::upsert(&store, huge, None, now).unwrap_err().contains("太长"));
+    let mut long_name = trigger::draft();
+    long_name.name = "名".repeat(81);
+    long_name.action = Action::TalkToBot { bot_id: bot.id, text: "a".into() };
+    assert!(trigger::upsert(&store, long_name, None, now).unwrap_err().contains("过长"));
+
+    let old_id = "old-trigger-01";
+    let old = format!(
+        r#"[{{"id":"{old_id}","name":"旧","event":{{"kind":"localTime","hour":7,"minute":5}},"action":{{"kind":"talkInGroup","groupId":"{}","text":"早"}}}}]"#,
+        group.id
+    );
+    std::fs::write(tmp.path.join("triggers.json"), old).unwrap();
+    let loaded = trigger::list(&store).unwrap();
+    assert_eq!(loaded[0].name, "旧");
+    assert!(!loaded[0].enabled);
+    assert_eq!(loaded[0].armed_at, 0);
+    assert!(!loaded[0].fired && !loaded[0].pending);
+    assert!(loaded[0].fired_on.is_empty());
+    assert!(matches!(loaded[0].event, Event::LocalTime { hour: 7, minute: 5 }));
+
+    trigger::delete(&store, old_id).unwrap();
+    assert!(trigger::list(&store).unwrap().is_empty());
+    assert!(trigger::delete(&store, old_id).unwrap_err().contains("不存在"));
+    assert!(trigger::delete(&store, "../secret").unwrap_err().contains("非法"));
+    std::fs::write(tmp.path.join("triggers.json"), "{").unwrap();
+    assert!(trigger::list(&store).unwrap_err().contains("损坏"));
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for byte in data {
+        crc ^= *byte as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
 }

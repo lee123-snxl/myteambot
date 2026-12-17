@@ -17,6 +17,23 @@ pub struct Bot {
     pub model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub folder: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub search: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub search_provider_id: String,
+    /// 空或 off 关闭，ask 每次确认，allow 直接允许。
+    #[serde(default, skip_serializing_if = "is_off")]
+    pub terminal: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mcp: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_off(value: &str) -> bool {
+    value.is_empty() || value == "off"
 }
 
 impl Bot {
@@ -28,6 +45,10 @@ impl Bot {
             provider_id: String::new(),
             model: String::new(),
             folder: String::new(),
+            search: false,
+            search_provider_id: String::new(),
+            terminal: String::new(),
+            mcp: false,
         }
     }
 }
@@ -94,5 +115,10 @@ pub fn validate(mut bot: Bot) -> Result<Bot, String> {
         return Err("非法 Bot 编号".into());
     }
     bot.folder = crate::folder::clean_root(&bot.folder)?;
+    bot.search_provider_id = bot.search_provider_id.trim().to_string();
+    if !bot.search_provider_id.is_empty() && !store::is_safe_id(&bot.search_provider_id) {
+        return Err("搜索提供方无效".into());
+    }
+    bot.terminal = crate::terminal::normalize(&bot.terminal)?;
     Ok(bot)
 }

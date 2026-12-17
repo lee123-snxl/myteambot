@@ -140,7 +140,9 @@ pub enum Round {
     Continue(String),
 }
 
-pub fn compose(prompt: &str, root: &str) -> String {
+pub const NUDGE: &str = "【文件夹】要查看或修改文件，必须在本条回复里写标记：单独一行「读取 相对路径」，或「写入」加真实相对路径，下一行 <<<，接着文件正文，再一行 >>>。程序会执行并删除标记。不要说没有权限，也不要复述这句。";
+
+pub fn brief(prompt: &str, root: &str) -> String {
     let root = root.trim();
     if root.is_empty() {
         return prompt.trim().to_string();
@@ -150,14 +152,71 @@ pub fn compose(prompt: &str, root: &str) -> String {
         Err(err) => format!("无法读取这个文件夹：{err}"),
     };
     let guide = format!(
-        "你可以读取和写入文件夹：{root}\n{body}\n需要其中还没给出的文件时，单独一行写：读取 相对路径\n写入或覆盖文件时，标记各占一行：\n写入 相对路径\n<<<\n文件内容\n>>>\n回答用户时不要留下这些标记。名为 target 或 .git 的子文件夹只列出名字，不展开。"
+        "下面这个文件夹由你读写：{root}\n查看文件用 read_file，保存文本用 write_file。路径不能含 ..、绝对路径或盘符。名为 target 或 .git 的子文件夹只列出名字，不展开。\n{body}"
     );
+    let prompt = prompt.trim();
+    if prompt.is_empty() { guide } else { format!("{prompt}\n\n{guide}") }
+}
+
+pub fn bytes(root: &str, path: &str) -> Result<Vec<u8>, String> {
+    let root_path = open_root(root)?;
+    let parts = parts_of(path)?;
+    let Some((name, parents)) = parts.split_last() else {
+        return Err("请选择一个文件".into());
+    };
+    let folder = open_dir_parts(&root_path, parents)?;
+    let target = folder.join(name);
+    if !target.exists() {
+        return Err("文件不存在".into());
+    }
+    let canon = target.canonicalize().map_err(|err| format!("无法打开：{err}"))?;
+    if !canon.starts_with(&root_path) || canon == root_path {
+        return Err("路径不能超出文件夹".into());
+    }
+    if canon.is_dir() {
+        return Err("这是文件夹，不能读取".into());
+    }
+    let meta = fs::metadata(&canon).map_err(|err| format!("无法读取文件：{err}"))?;
+    if meta.len() > MAX_BYTES {
+        return Err("文件不能超过 8MB".into());
+    }
+    fs::read(&canon).map_err(|err| format!("无法读取文件：{err}"))
+}
+
+pub fn compose(prompt: &str, root: &str) -> String {
+    let root = root.trim();
+    if root.is_empty() {
+        return prompt.trim().to_string();
+    }
+    let body = match snapshot(root) {
+        Ok(text) => text,
+        Err(err) => format!("无法读取这个文件夹：{err}"),
+    };
+    let guide = format!("{}\n{body}\n{NUDGE}", rule(root));
     let prompt = prompt.trim();
     if prompt.is_empty() {
         guide
     } else {
         format!("{prompt}\n\n{guide}")
     }
+}
+
+pub fn nudge(text: &str) -> String {
+    let text = text.trim_end();
+    if text.ends_with(NUDGE) {
+        return text.to_string();
+    }
+    if text.is_empty() {
+        NUDGE.to_string()
+    } else {
+        format!("{text}\n\n{NUDGE}")
+    }
+}
+
+fn rule(root: &str) -> String {
+    format!(
+        "你就是正在写这条回复的模型。下面这个文件夹由你读写：{root}\n程序会检查这条回复：看到标记就执行，再把标记从用户看到的文字里删掉。\n用户要求查看、新建或修改其中的文件时，必须在同一条回复里写出标记，文件才会变化。你之前若说过不能读写，以本说明为准。\n读取还没给出全文的文件时，单独一行写：读取 相对路径\n新建或覆盖文件时，按下面的分行写，路径换成真实相对路径，正文换成要保存的内容：\n写入 相对路径\n<<<\n文件内容\n>>>\n路径不能含 ..、绝对路径或盘符。一次回复可以写多个文件。名为 target 或 .git 的子文件夹只列出名字，不展开。"
+    )
 }
 
 pub fn round(root: &str, reply: &str) -> Result<Round, String> {
@@ -473,36 +532,24 @@ fn parse_reply(reply: &str) -> ParsedReply {
     while index < lines.len() {
         let line = lines[index].trim_end_matches('\r');
         if let Some(path) = command(line, "读取") {
-            actions.push(ReplyAction::Read(path.to_string()));
+            actions.push(ReplyAction::Read(path));
             index += 1;
             continue;
         }
         if let Some(path) = command(line, "写入") {
-            if index + 1 >= lines.len() || lines[index + 1].trim_end_matches('\r').trim() != "<<<" {
-                actions.push(ReplyAction::Bad(format!("写入 {path} 缺少开始标记 <<<")));
-                index += 1;
-                continue;
-            }
-            index += 2;
-            let mut body = String::new();
-            let mut closed = false;
-            while index < lines.len() {
-                let row = lines[index].trim_end_matches('\r');
-                if row.trim() == ">>>" {
-                    closed = true;
-                    index += 1;
-                    break;
+            match take_write(&lines, index) {
+                WriteTake::Ready { body, next } => {
+                    actions.push(ReplyAction::Write { path, body });
+                    index = next;
                 }
-                if !body.is_empty() {
-                    body.push('\n');
+                WriteTake::Missing { next } => {
+                    actions.push(ReplyAction::Bad(format!("写入 {path} 缺少开始标记 <<<")));
+                    index = next;
                 }
-                body.push_str(row);
-                index += 1;
-            }
-            if closed {
-                actions.push(ReplyAction::Write { path: path.to_string(), body });
-            } else {
-                actions.push(ReplyAction::Bad(format!("写入 {path} 缺少结束标记 >>>")));
+                WriteTake::Open { next } => {
+                    actions.push(ReplyAction::Bad(format!("写入 {path} 缺少结束标记 >>>")));
+                    index = next;
+                }
             }
             continue;
         }
@@ -515,20 +562,105 @@ fn parse_reply(reply: &str) -> ParsedReply {
     ParsedReply { visible, actions }
 }
 
-fn command<'a>(line: &'a str, verb: &str) -> Option<&'a str> {
-    let line = line.trim();
+enum WriteTake {
+    Ready { body: String, next: usize },
+    Missing { next: usize },
+    Open { next: usize },
+}
+
+fn take_write(lines: &[&str], index: usize) -> WriteTake {
+    let mut look = index + 1;
+    while look < lines.len() && lines[look].trim().is_empty() {
+        look += 1;
+    }
+    if look >= lines.len() {
+        return WriteTake::Missing { next: index + 1 };
+    }
+    let opener = lines[look].trim_end_matches('\r').trim();
+    if opener == "<<<" {
+        return take_until(lines, look + 1, ">>>");
+    }
+    if fence_open(opener) {
+        return take_until(lines, look + 1, "```");
+    }
+    WriteTake::Missing { next: index + 1 }
+}
+
+fn take_until(lines: &[&str], mut index: usize, end: &str) -> WriteTake {
+    let mut body = String::new();
+    while index < lines.len() {
+        let row = lines[index].trim_end_matches('\r');
+        if row.trim() == end {
+            return WriteTake::Ready { body, next: index + 1 };
+        }
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        body.push_str(row);
+        index += 1;
+    }
+    WriteTake::Open { next: index }
+}
+
+fn fence_open(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("```") else {
+        return false;
+    };
+    !rest.contains('`')
+}
+
+fn command(line: &str, verb: &str) -> Option<String> {
+    let line = normalize_command_line(line);
     let rest = line.strip_prefix(verb)?;
     let mut chars = rest.chars();
     let first = chars.next()?;
-    if first != ' ' && first != '\t' && first != ':' && first != '：' {
+    if first != ':' && first != '：' && !first.is_whitespace() {
         return None;
     }
-    let path = rest.trim_start_matches([' ', '\t', ':', '：']).trim();
-    if path.is_empty() {
-        None
-    } else {
-        Some(path)
+    let path = clean_path(rest.trim_start_matches(|ch: char| ch.is_whitespace() || ch == ':' || ch == '：'));
+    if path.is_empty() { None } else { Some(path) }
+}
+
+fn normalize_command_line(line: &str) -> String {
+    let mut line = line.trim().to_string();
+    for _ in 0..8 {
+        let trimmed = line.trim();
+        let next = if let Some(rest) = trimmed.strip_prefix('>') {
+            rest.trim_start()
+        } else if let Some(rest) = trimmed.strip_prefix("- ") {
+            rest.trim_start()
+        } else if let Some(rest) = trimmed.strip_prefix("* ") {
+            rest.trim_start()
+        } else if let Some(rest) = trimmed.strip_prefix("+ ") {
+            rest.trim_start()
+        } else if let Some(rest) = strip_ordered_prefix(trimmed) {
+            rest
+        } else {
+            break;
+        };
+        if next.is_empty() || next.len() >= trimmed.len() {
+            break;
+        }
+        line = next.to_string();
     }
+    line.replace("**", "").replace("__", "")
+}
+
+fn strip_ordered_prefix(line: &str) -> Option<&str> {
+    let digits = line.chars().take_while(|ch| ch.is_ascii_digit()).count();
+    if digits == 0 || digits > 3 {
+        return None;
+    }
+    let rest = line.get(digits..)?;
+    let rest = rest.strip_prefix(['.', ')', '、'])?;
+    Some(rest.trim_start())
+}
+
+fn clean_path(path: &str) -> String {
+    path.trim()
+        .trim_matches(['`', '"', '\'', '「', '」', '“', '”'])
+        .trim()
+        .to_string()
 }
 
 fn ensure_dirs(root: &Path, parts: &[String]) -> Result<(), String> {

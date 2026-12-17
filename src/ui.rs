@@ -2,7 +2,7 @@ mod explorer;
 mod shell;
 
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -11,9 +11,13 @@ use crate::chat::{self, Message};
 use crate::folder::{self, Entry};
 use crate::group::{self, Group, GroupFile, GroupMessage};
 use crate::http_client;
+use crate::mcp::{self, Server};
 use crate::media::{self, Outcome};
+use crate::mention;
 use crate::providers::{self, Provider, TestReport};
 use crate::store::Store;
+use crate::tools::Permit;
+use crate::trigger::{self, Action};
 use crate::usage;
 use shell::{
     bar_action, danger_button, group_title, note, page, primary_button, tab_label, tab_strip, Activity, Tab, TabEvent,
@@ -71,6 +75,8 @@ enum Panel {
     Bot,
     Chat,
     Group,
+    Mcp,
+    Trigger,
 }
 
 /// 编辑区的标签：主页面（对话或表单）、群组设置、文件夹预览、群组文件预览。
@@ -84,12 +90,17 @@ enum View {
 
 enum Nav {
     NewProvider,
+    NewSearch,
     NewBot,
     NewGroup,
+    NewMcp,
+    NewTrigger,
     Provider(String),
     Bot(String),
     Chat(String),
     Group(String),
+    Mcp(String),
+    Trigger(String),
 }
 
 #[derive(Clone)]
@@ -98,6 +109,19 @@ enum Confirm {
     Bot(String),
     Group(String),
     Chat(String),
+    Mcp(String),
+    Trigger(String),
+}
+
+enum Note {
+    Status(String),
+    Ask { command: String, reply: Sender<bool> },
+    Done(Result<Outcome, String>),
+}
+
+enum Drain {
+    Keep(Receiver<Note>),
+    Done(Result<Outcome, String>),
 }
 
 #[derive(Clone, Copy)]
@@ -107,12 +131,12 @@ enum ProbeKind {
 }
 
 enum Job {
-    Chat { bot_id: String, rx: Receiver<Result<Outcome, String>> },
+    Chat { bot_id: String, rx: Receiver<Note> },
     Group {
         group_id: String,
         bot_id: String,
         rest: Vec<String>,
-        rx: Receiver<Result<Outcome, String>>,
+        rx: Receiver<Note>,
     },
     Probe {
         kind: ProbeKind,
@@ -141,6 +165,8 @@ struct App {
     group_name_base: String,
     group_folder: String,
     group_folder_base: String,
+    group_terminal: String,
+    group_terminal_base: String,
     group_messages: Vec<GroupMessage>,
     group_files: Vec<GroupFile>,
     browse_dir: String,
@@ -155,6 +181,20 @@ struct App {
     preview_id: String,
     preview_text: String,
     input: String,
+    pending_files: Vec<(String, Vec<u8>)>,
+    work_status: String,
+    permit_command: String,
+    permit_tx: Option<Sender<bool>>,
+    mcp_servers: Vec<Server>,
+    mcp_form: Server,
+    mcp_base: Server,
+    mcp_args: String,
+    mcp_args_base: String,
+    mcp_env: String,
+    mcp_env_base: String,
+    triggers: Vec<trigger::Trigger>,
+    trigger_form: trigger::Trigger,
+    trigger_base: trigger::Trigger,
     notice: String,
     notice_ok: bool,
     notice_at: Instant,
@@ -163,7 +203,15 @@ struct App {
     job: Option<Job>,
     confirm: Option<Confirm>,
     focus_input: bool,
+    mention_cursor: usize,
+    mention_focused: bool,
     data_dir: String,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        mcp::shutdown();
+    }
 }
 
 impl App {
@@ -202,8 +250,28 @@ impl App {
                 Vec::new()
             }
         };
+        let mcp_servers = match mcp::load(&store) {
+            Ok(items) => items,
+            Err(err) => {
+                if notice.is_empty() {
+                    notice = err;
+                }
+                Vec::new()
+            }
+        };
+        let triggers = match trigger::list(&store) {
+            Ok(items) => items,
+            Err(err) => {
+                if notice.is_empty() {
+                    notice = err;
+                }
+                Vec::new()
+            }
+        };
         let provider_form = Provider::draft("openai");
         let bot_form = Bot::draft();
+        let mcp_form = mcp::draft();
+        let trigger_form = trigger::draft();
         Self {
             data_dir: store.root().display().to_string(),
             store,
@@ -225,6 +293,8 @@ impl App {
             group_name_base: String::new(),
             group_folder: String::new(),
             group_folder_base: String::new(),
+            group_terminal: String::new(),
+            group_terminal_base: String::new(),
             group_messages: Vec::new(),
             group_files: Vec::new(),
             browse_dir: String::new(),
@@ -239,6 +309,20 @@ impl App {
             preview_id: String::new(),
             preview_text: String::new(),
             input: String::new(),
+            pending_files: Vec::new(),
+            work_status: String::new(),
+            permit_command: String::new(),
+            permit_tx: None,
+            mcp_servers,
+            mcp_base: mcp_form.clone(),
+            mcp_form,
+            mcp_args: String::new(),
+            mcp_args_base: String::new(),
+            mcp_env: String::new(),
+            mcp_env_base: String::new(),
+            triggers,
+            trigger_base: trigger_form.clone(),
+            trigger_form,
             notice,
             notice_ok: false,
             notice_at: Instant::now(),
@@ -247,6 +331,8 @@ impl App {
             job: None,
             confirm: None,
             focus_input: false,
+            mention_cursor: 0,
+            mention_focused: false,
         }
     }
 
@@ -264,7 +350,9 @@ impl App {
             self.editor(ui, talking);
         });
         self.notification(ctx, talking);
+        self.permit_dialog(ctx);
         self.confirm_dialog(ctx);
+        self.tick_triggers(ctx);
     }
 
     fn fix_view(&mut self) {
@@ -284,21 +372,13 @@ impl App {
             return;
         };
         match job {
-            Job::Chat { bot_id, rx } => match rx.try_recv() {
-                Ok(result) => self.finish_chat(bot_id, result),
-                Err(TryRecvError::Empty) => {
-                    self.job = Some(Job::Chat { bot_id, rx });
-                    ctx.request_repaint_after(Duration::from_millis(80));
-                }
-                Err(TryRecvError::Disconnected) => self.finish_chat(bot_id, Err("请求中断".into())),
+            Job::Chat { bot_id, rx } => match self.drain(ctx, rx) {
+                Drain::Keep(rx) => self.job = Some(Job::Chat { bot_id, rx }),
+                Drain::Done(result) => self.finish_chat(bot_id, result),
             },
-            Job::Group { group_id, bot_id, rest, rx } => match rx.try_recv() {
-                Ok(result) => self.finish_group(group_id, bot_id, rest, result),
-                Err(TryRecvError::Empty) => {
-                    self.job = Some(Job::Group { group_id, bot_id, rest, rx });
-                    ctx.request_repaint_after(Duration::from_millis(80));
-                }
-                Err(TryRecvError::Disconnected) => self.finish_group(group_id, bot_id, rest, Err("请求中断".into())),
+            Job::Group { group_id, bot_id, rest, rx } => match self.drain(ctx, rx) {
+                Drain::Keep(rx) => self.job = Some(Job::Group { group_id, bot_id, rest, rx }),
+                Drain::Done(result) => self.finish_group(group_id, bot_id, rest, result),
             },
             Job::Probe { kind, provider_id, rx } => match rx.try_recv() {
                 Ok(result) => self.finish_probe(provider_id, result),
@@ -308,6 +388,34 @@ impl App {
                 }
                 Err(TryRecvError::Disconnected) => self.set_err("请求中断"),
             },
+        }
+    }
+
+    fn drain(&mut self, ctx: &egui::Context, rx: Receiver<Note>) -> Drain {
+        loop {
+            match rx.try_recv() {
+                Ok(Note::Status(text)) => self.work_status = text,
+                Ok(Note::Ask { command, reply }) => {
+                    self.permit_command = command;
+                    self.permit_tx = Some(reply);
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                    return Drain::Keep(rx);
+                }
+                Ok(Note::Done(result)) => {
+                    self.work_status.clear();
+                    self.permit_command.clear();
+                    self.permit_tx = None;
+                    return Drain::Done(result);
+                }
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                    return Drain::Keep(rx);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.work_status.clear();
+                    return Drain::Done(Err("请求中断".into()));
+                }
+            }
         }
     }
 
@@ -362,11 +470,22 @@ impl App {
         if self.panel == Panel::Group && self.group_id == group_id && !folder.is_empty() {
             self.reload_browse(&folder);
         }
-        match result {
+        match &result {
             Ok(_) => self.clear_notice(),
-            Err(err) => self.set_err(err),
+            Err(err) => self.set_err(err.clone()),
         }
-        self.continue_group(group_id, rest);
+        let mut next = Vec::new();
+        if let Ok(outcome) = &result {
+            if let Ok(targets) = group::followup_ids(&self.store, &group_id, &bot_id, &outcome.text) {
+                next.extend(targets);
+            }
+        }
+        for queued in rest {
+            if !next.contains(&queued) {
+                next.push(queued);
+            }
+        }
+        self.continue_group(group_id, next);
     }
 
     fn continue_group(&mut self, group_id: String, queue: Vec<String>) {
@@ -374,11 +493,8 @@ impl App {
             Ok(Some((prepared, rest))) => {
                 self.reload_group_messages(&group_id);
                 let bot_id = prepared.bot_id.clone();
-                let (tx, rx) = mpsc::channel();
-                thread::spawn(move || {
-                    let result = group::run(prepared, http_client::send);
-                    let _ = tx.send(result);
-                });
+                let rx = spawn_work(move |status, confirm| group::run_with(prepared, http_client::send, status, confirm));
+                self.work_status.clear();
                 self.job = Some(Job::Group { group_id, bot_id, rest, rx });
             }
             Ok(None) => self.reload_group_messages(&group_id),
@@ -391,13 +507,15 @@ impl App {
             return;
         }
         let text = self.input.trim().to_string();
-        if text.is_empty() || self.group_id.is_empty() {
+        if (text.is_empty() && self.pending_files.is_empty()) || self.group_id.is_empty() {
             return;
         }
         let group_id = self.group_id.clone();
-        let queue = match group::post_user(&self.store, &group_id, &text) {
+        let files = std::mem::take(&mut self.pending_files);
+        let queue = match group::post_with(&self.store, &group_id, &text, &files) {
             Ok(queue) => queue,
             Err(err) => {
+                self.pending_files = files;
                 self.set_err(err);
                 return;
             }
@@ -493,6 +611,8 @@ impl App {
             (Panel::Home, _) => self.show_home(ui),
             (Panel::Provider, _) => self.show_provider(ui),
             (Panel::Bot, _) => self.show_bot(ui),
+            (Panel::Mcp, _) => self.show_mcp(ui),
+            (Panel::Trigger, _) => self.show_trigger(ui),
             (Panel::Chat | Panel::Group, View::Browse) => {
                 let title = self.browse_file.clone();
                 let body = self.browse_text.clone();
@@ -514,7 +634,11 @@ impl App {
         let mut tabs = match self.panel {
             Panel::Home => vec![main("欢迎".into(), false)],
             Panel::Provider => vec![main(
-                if self.provider_form.id.is_empty() { "新的提供方".into() } else { tab_label(&self.provider_base.name, "提供方") },
+                if self.provider_form.id.is_empty() {
+                    if is_search_provider(&self.provider_form) { "新的搜索提供方".into() } else { "新的提供方".into() }
+                } else {
+                    tab_label(&self.provider_base.name, "提供方")
+                },
                 self.dirty(),
             )],
             Panel::Bot => vec![main(
@@ -522,6 +646,18 @@ impl App {
                 self.dirty(),
             )],
             Panel::Chat => vec![main(self.bot_label(&self.chat_id), false)],
+            Panel::Mcp => vec![main(
+                if self.mcp_form.id.is_empty() { "新的 MCP 服务".into() } else { tab_label(&self.mcp_base.name, "MCP") },
+                self.dirty(),
+            )],
+            Panel::Trigger => vec![main(
+                if self.trigger_form.id.is_empty() {
+                    "新的触发器".into()
+                } else {
+                    tab_label(&self.trigger_base.name, "触发器")
+                },
+                self.dirty(),
+            )],
             Panel::Group => vec![
                 main(tab_label(&self.group_name_base, "群组"), false),
                 Tab { label: "设置".into(), view: View::Settings, dirty: self.dirty(), closable: false },
@@ -550,8 +686,10 @@ impl App {
             ui.add_space(4.0);
             for (text, target) in [
                 ("添加模型提供方…", Nav::NewProvider),
+                ("添加搜索提供方…", Nav::NewSearch),
                 ("新建 Bot…", Nav::NewBot),
                 ("新建群组…", Nav::NewGroup),
+                ("新建触发器…", Nav::NewTrigger),
             ] {
                 if ui.link(egui::RichText::new(text).size(14.0)).clicked() {
                     nav = Some(target);
@@ -561,10 +699,11 @@ impl App {
             ui.label(egui::RichText::new("步骤").size(16.0).color(BRIGHT));
             ui.add_space(4.0);
             for line in [
-                "1. 在左侧「模型提供方」里添加提供方。云端接口填写密钥，本地模型选 Ollama 或兼容地址。用途可以是对话、生图、语音或视频。",
+                "1. 在左侧「模型提供方」里添加对话、生图、语音或视频。搜索单独在「搜索提供方」里添加 Brave、Tavily 或 SearXNG。",
                 "2. 在左侧「Bot」里新建 Bot，写下名字和提示词。",
                 "3. 在左侧「会话」的「单聊」里选择一个 Bot，开始对话。",
                 "4. 在「会话」的「群组」里新建群组，到「设置」标签加入 Bot，然后在群里说话。文件在左侧「资源管理器」里放入和浏览。",
+                "5. 在左侧「触发器」里设定本地时间或倒计时，到点后向一个 Bot 或一个群组说话。",
             ] {
                 ui.add(egui::Label::new(egui::RichText::new(line).color(TEXT)).wrap());
             }
@@ -579,10 +718,22 @@ impl App {
     }
 
     fn provider_form_body(&mut self, ui: &mut egui::Ui) {
-        ui.heading(if self.provider_form.id.is_empty() { "添加模型提供方" } else { "编辑模型提供方" });
+        let search_form = is_search_provider(&self.provider_form);
+        ui.heading(match (self.provider_form.id.is_empty(), search_form) {
+            (true, true) => "添加搜索提供方",
+            (true, false) => "添加模型提供方",
+            (false, true) => "编辑搜索提供方",
+            (false, false) => "编辑模型提供方",
+        });
         self.form_buttons(ui, true);
         group_title(ui, "常规");
-        field(ui, "名称", &mut self.provider_form.name, false, "例如：我的 DeepSeek");
+        field(
+            ui,
+            "名称",
+            &mut self.provider_form.name,
+            false,
+            if search_form { "例如：我的 Brave" } else { "例如：我的 DeepSeek" },
+        );
         let previous = self.provider_form.kind.clone();
         let mut kind = previous.clone();
         setting_label(ui, "接口类型");
@@ -617,7 +768,12 @@ impl App {
             self.provider_form.task = if picked_task == "chat" { String::new() } else { picked_task };
         }
         if !providers::supports_task(&self.provider_form.kind, if self.provider_form.task.is_empty() { "chat" } else { &self.provider_form.task }) {
-            ui.label(egui::RichText::new("这个接口只能对话").size(12.0).color(WARN));
+            let only = if crate::search::is_kind(&self.provider_form.kind) {
+                "这个接口只能搜索"
+            } else {
+                "这个接口只能对话"
+            };
+            ui.label(egui::RichText::new(only).size(12.0).color(WARN));
         }
         self.preset_buttons(ui);
         group_title(ui, "连接");
@@ -626,6 +782,8 @@ impl App {
             ui.label(egui::RichText::new("把地址改成你的资源，例如 https://my-name.openai.azure.com").size(12.0).color(MUTED));
         }
         field(ui, "API 密钥", &mut self.provider_form.api_key, true, "本地服务通常不用填");
+        let search_kind = crate::search::is_kind(&self.provider_form.kind);
+        if !search_kind {
         group_title(ui, "模型");
         let model_label = if self.provider_form.kind == "azure" { "部署名" } else { "默认模型" };
         field(ui, model_label, &mut self.provider_form.model, false, "可稍后从模型列表选择");
@@ -646,6 +804,7 @@ impl App {
             field(ui, "API 版本", &mut self.provider_form.api_version, false, "2024-10-21");
         }
         self.model_chips(ui);
+        }
     }
 
     fn show_bot(&mut self, ui: &mut egui::Ui) {
@@ -764,6 +923,40 @@ impl App {
         group_title(ui, "文件夹");
         folder_field(ui, &mut self.bot_form.folder, "选择 Bot 的文件夹");
         note(ui, "保存后，单聊时这个 Bot 会读取这个文件夹，也可以把内容写进去。读到的文本会发给模型");
+        group_title(ui, "联网搜索");
+        ui.checkbox(&mut self.bot_form.search, "允许这个 Bot 搜索和打开网页");
+        let search_providers = self
+            .providers
+            .iter()
+            .filter(|item| providers::task_of(&item.task).ok() == Some("search"))
+            .map(|item| (item.id.clone(), item.name.clone()))
+            .collect::<Vec<_>>();
+        let mut search_id = self.bot_form.search_provider_id.clone();
+        let search_shown = search_providers
+            .iter()
+            .find(|(id, _)| id == &search_id)
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| "未选择".to_string());
+        setting_label(ui, "搜索提供方");
+        egui::ComboBox::from_id_salt("bot-search")
+            .selected_text(search_shown)
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut search_id, String::new(), "未选择");
+                for (id, name) in &search_providers {
+                    ui.selectable_value(&mut search_id, id.clone(), name);
+                }
+            });
+        self.bot_form.search_provider_id = search_id;
+        if self.bot_form.search && search_providers.is_empty() {
+            note(ui, "先在模型提供方里添加一个搜索接口");
+        }
+        group_title(ui, "终端");
+        terminal_picker(ui, "bot-terminal", &mut self.bot_form.terminal);
+        note(ui, "单聊用这里的权限。关闭时没有终端。每次确认会弹出命令。直接允许会立刻执行。");
+        group_title(ui, "MCP");
+        ui.checkbox(&mut self.bot_form.mcp, "使用已启用的 MCP 服务");
+        note(ui, "服务在左侧「模型提供方」下面配置。群聊也看这个开关。");
     }
 
     fn show_chat(&mut self, ui: &mut egui::Ui) {
@@ -783,7 +976,7 @@ impl App {
                 ui.label(egui::RichText::new("从下面的输入框开始对话").color(MUTED));
             });
         }
-        let rows: Vec<(String, String, String, u64, u64)> = self
+        let rows: Vec<(String, String, String, String, u64, u64)> = self
             .messages
             .iter()
             .map(|message| {
@@ -791,21 +984,22 @@ impl App {
                     message.role.clone(),
                     message.content.clone(),
                     message.file.clone(),
+                    attachment_names(&message.attachments),
                     message.input_tokens,
                     message.output_tokens,
                 )
             })
             .collect();
-        for (role, content, file, input_tokens, output_tokens) in rows {
+        for (role, content, file, names, input_tokens, output_tokens) in rows {
             match role.as_str() {
-                "user" => self.show_record(ui, Some("你"), &content, &file, true, input_tokens, output_tokens),
-                "assistant" => self.show_record(ui, Some(bot_name), &content, &file, false, input_tokens, output_tokens),
+                "user" => self.show_record(ui, Some("你"), &content, &file, &names, true, input_tokens, output_tokens),
+                "assistant" => self.show_record(ui, Some(bot_name), &content, &file, "", false, input_tokens, output_tokens),
                 _ => error_line(ui, &content),
             }
             ui.add_space(8.0);
         }
         if self.busy_for_bot() {
-            let label = working_label(self.provider_task(&self.chat_id), "");
+            let label = self.live_label(&self.chat_id, "");
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(label);
@@ -841,6 +1035,9 @@ impl App {
         field(ui, "名字", &mut self.group_name, false, "例如：项目讨论");
         folder_field(ui, &mut self.group_folder, "选择群组的文件夹");
         note(ui, "保存后，群里的 Bot 会读取这个文件夹，也可以把内容写进去。读到的文本会发给模型");
+        group_title(ui, "终端");
+        terminal_picker(ui, "group-terminal", &mut self.group_terminal);
+        note(ui, "群里的终端只看这里，不看 Bot 自己的权限。");
         if save {
             match self.save_group() {
                 Ok(()) => self.set_ok("已保存"),
@@ -850,6 +1047,7 @@ impl App {
         if cancel {
             self.group_name = self.group_name_base.clone();
             self.group_folder = self.group_folder_base.clone();
+            self.group_terminal = self.group_terminal_base.clone();
             self.clear_notice();
         }
         if remove {
@@ -944,7 +1142,7 @@ impl App {
                 }
             });
         }
-        let rows: Vec<(String, String, String, String, u64, u64)> = self
+        let rows: Vec<(String, String, String, String, String, u64, u64)> = self
             .group_messages
             .iter()
             .map(|message| {
@@ -953,17 +1151,18 @@ impl App {
                     message.content.clone(),
                     message.file.clone(),
                     message.speaker_id.clone(),
+                    attachment_names(&message.attachments),
                     message.input_tokens,
                     message.output_tokens,
                 )
             })
             .collect();
-        for (role, content, file, speaker, input_tokens, output_tokens) in rows {
+        for (role, content, file, speaker, names, input_tokens, output_tokens) in rows {
             match role.as_str() {
-                "user" => self.show_record(ui, Some("你"), &content, &file, true, input_tokens, output_tokens),
+                "user" => self.show_record(ui, Some("你"), &content, &file, &names, true, input_tokens, output_tokens),
                 "assistant" => {
                     let name = self.bot_label(&speaker);
-                    self.show_record(ui, Some(&name), &content, &file, false, input_tokens, output_tokens);
+                    self.show_record(ui, Some(&name), &content, &file, "", false, input_tokens, output_tokens);
                 }
                 _ => {
                     let text = if speaker.is_empty() {
@@ -978,12 +1177,22 @@ impl App {
         }
         if let Some(bot_id) = self.group_speaker() {
             let name = self.bot_label(&bot_id);
-            let label = working_label(self.provider_task(&bot_id), &name);
+            let label = self.live_label(&bot_id, &name);
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(label);
             });
         }
+    }
+
+    fn live_label(&self, bot_id: &str, name: &str) -> String {
+        if self.permit_tx.is_some() {
+            return if name.is_empty() { "等待确认命令…".into() } else { format!("{name} 等待确认命令…") };
+        }
+        if !self.work_status.is_empty() {
+            return if name.is_empty() { self.work_status.clone() } else { format!("{name} {}", self.work_status) };
+        }
+        working_label(self.provider_task(bot_id), name)
     }
 
     fn show_record(
@@ -992,6 +1201,7 @@ impl App {
         caption: Option<&str>,
         text: &str,
         file: &str,
+        names: &str,
         mine: bool,
         input_tokens: u64,
         output_tokens: u64,
@@ -1004,6 +1214,10 @@ impl App {
             if let Some((id, size)) = image {
                 ui.add_space(4.0);
                 ui.add(egui::Image::new(egui::load::SizedTexture::new(id, fit_media(size))));
+            }
+            if !names.is_empty() {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(format!("附件 {names}")).size(12.0).color(MUTED));
             }
             if !file_owned.is_empty() {
                 ui.add_space(4.0);
@@ -1059,7 +1273,7 @@ impl App {
         let focus = self.focus_input;
         let in_group = self.panel == Panel::Group;
         let hint = if in_group {
-            "对群组说一句，Enter 发送".to_string()
+            "对群组说一句，@ 点名，Enter 发送".to_string()
         } else {
             match self.provider_task(&self.chat_id) {
                 "image" => "描述要生成的图片，Enter 发送",
@@ -1069,13 +1283,37 @@ impl App {
             }
             .to_string()
         };
+        let names = if in_group { self.group_member_names() } else { Vec::new() };
+        let picker = if in_group && self.mention_focused && !busy {
+            mention::picker(&self.input, self.mention_cursor, &names)
+        } else {
+            None
+        };
         let outer = egui::Frame::NONE.fill(EDITOR_BG).inner_margin(egui::Margin { left: 20, right: 20, top: 8, bottom: 14 });
         egui::TopBottomPanel::bottom("composer")
             .frame(outer)
+            .resizable(false)
             .show_separator_line(false)
             .show_inside(ui, |ui| {
+                let can_attach = in_group || self.provider_task(&self.chat_id) == "chat";
+                if can_attach {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(!busy && self.pending_files.len() < 4, egui::Button::new("添加文件")).clicked() {
+                            self.pick_attachments();
+                        }
+                        let mut drop_at = None;
+                        for (index, (name, _)) in self.pending_files.iter().enumerate() {
+                            if ui.small_button(format!("{name} ×")).clicked() {
+                                drop_at = Some(index);
+                            }
+                        }
+                        if let Some(index) = drop_at {
+                            self.pending_files.remove(index);
+                        }
+                    });
+                }
                 let focused = ui.memory(|memory| memory.has_focus(egui::Id::new("composer-input")));
-                egui::Frame::NONE
+                let input_frame = egui::Frame::NONE
                     .fill(INPUT_BG)
                     .stroke(egui::Stroke::new(1.0_f32, if focused { ACCENT } else { INPUT_BORDER }))
                     .corner_radius(egui::CornerRadius::same(6))
@@ -1083,27 +1321,49 @@ impl App {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let width = (ui.available_width() - 72.0).max(120.0);
-                            let edit = egui::TextEdit::singleline(&mut self.input)
+                            let output = egui::TextEdit::singleline(&mut self.input)
                                 .id(egui::Id::new("composer-input"))
+                                .interactive(!busy)
                                 .frame(false)
                                 .font(egui::FontId::proportional(14.0))
+                                .text_color(egui::Color32::WHITE)
                                 .desired_width(width)
-                                .hint_text(hint);
-                            let response = ui.add_enabled(!busy, edit);
+                                .hint_text(&hint)
+                                .show(ui);
                             if focus {
-                                response.request_focus();
+                                output.response.request_focus();
                             }
-                            if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                            self.mention_cursor = output
+                                .cursor_range
+                                .map(|range| range.primary.ccursor.index)
+                                .unwrap_or_else(|| self.input.chars().count());
+                            self.mention_focused = output.response.has_focus();
+                            if output.response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                                 send = true;
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let can_send = !busy && !self.input.trim().is_empty();
+                                let can_send = !busy && (!self.input.trim().is_empty() || !self.pending_files.is_empty());
                                 if primary_button(ui, "发送", can_send) {
                                     send = true;
                                 }
                             });
                         });
                     });
+                if let Some(picker) = picker.as_ref() {
+                    if let Some(name) = show_mention_menu(ui, input_frame.response.rect, &picker.names) {
+                        let (text, cursor) = mention::apply(&self.input, picker.at, picker.end, &name);
+                        self.input = text;
+                        let id = egui::Id::new("composer-input");
+                        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+                            let range = egui::text::CCursorRange::one(egui::text::CCursor::new(cursor));
+                            state.cursor.set_char_range(Some(range));
+                            state.store(ui.ctx(), id);
+                        }
+                        ui.memory_mut(|mem| mem.request_focus(id));
+                        self.mention_cursor = cursor;
+                        self.mention_focused = true;
+                    }
+                }
             });
         if focus {
             self.focus_input = false;
@@ -1117,6 +1377,68 @@ impl App {
         }
     }
 
+    fn group_member_names(&self) -> Vec<String> {
+        let Some(group) = self.groups.iter().find(|group| group.id == self.group_id) else {
+            return Vec::new();
+        };
+        group
+            .bot_ids
+            .iter()
+            .filter_map(|id| self.bots.iter().find(|bot| &bot.id == id).map(|bot| bot.name.clone()))
+            .collect()
+    }
+}
+
+/// 输入框正上方的紧凑名单。按下就写入：等松手的话，输入框会先失焦，名单已经没了。
+fn show_mention_menu(ui: &egui::Ui, anchor: egui::Rect, names: &[String]) -> Option<String> {
+    let mut chosen = None;
+    let pressed = ui.input(|input| input.pointer.primary_pressed());
+    let pointer = ui.input(|input| input.pointer.latest_pos());
+    let mut pos = anchor.left_top();
+    if let Some(to_global) = ui.ctx().layer_transform_to_global(ui.layer_id()) {
+        pos = to_global * pos;
+    }
+    pos.y -= 4.0;
+    egui::Area::new(egui::Id::new("mention-menu"))
+        .order(egui::Order::Foreground)
+        .interactable(true)
+        .fade_in(false)
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .fixed_pos(pos)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::NONE
+                .fill(CARD)
+                .stroke(egui::Stroke::new(1.0_f32, INPUT_BORDER))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(4))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                        for name in names {
+                            let galley = ui.painter().layout_no_wrap(
+                                format!("@{name}"),
+                                egui::FontId::proportional(13.0),
+                                egui::Color32::WHITE,
+                            );
+                            let size = egui::vec2(galley.size().x + 16.0, (galley.size().y + 8.0).max(22.0));
+                            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                            let hot = pointer.is_some_and(|pos| rect.contains(pos));
+                            if hot {
+                                ui.painter().rect_filled(rect, 4.0, INPUT_BG);
+                            }
+                            let text_pos = egui::pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0);
+                            ui.painter().galley(text_pos, galley, egui::Color32::WHITE);
+                            if pressed && hot {
+                                chosen = Some(name.clone());
+                            }
+                        }
+                    });
+                });
+        });
+    chosen
+}
+
+impl App {
     fn preset_buttons(&mut self, ui: &mut egui::Ui) {
         let mut chosen: Option<&'static str> = None;
         ui.add_space(6.0);
@@ -1124,7 +1446,7 @@ impl App {
             .id_salt(("provider-presets", self.provider_form.id.clone()))
             .default_open(self.provider_form.id.is_empty())
             .show(ui, |ui| {
-                for group in ["云端 API", "本地", "生图、语音、视频"] {
+                for group in ["云端 API", "本地", "生图、语音、视频", "搜索"] {
                     note(ui, group);
                     ui.horizontal_wrapped(|ui| {
                         for preset in providers::presets().iter().filter(|item| item.group == group) {
@@ -1163,7 +1485,8 @@ impl App {
             if provider && ui.add_enabled(!busy, egui::Button::new("测试连接")).clicked() {
                 test = true;
             }
-            if ui.add_enabled(!busy, egui::Button::new("读取模型")).clicked() {
+            let search_form = provider && (crate::search::is_kind(&self.provider_form.kind) || self.provider_form.task == "search");
+            if !search_form && ui.add_enabled(!busy, egui::Button::new("读取模型")).clicked() {
                 models = true;
             }
             if ui.button("取消").clicked() {
@@ -1226,6 +1549,50 @@ impl App {
         }
     }
 
+    fn permit_dialog(&mut self, ctx: &egui::Context) {
+        if self.permit_tx.is_none() {
+            return;
+        }
+        let command = self.permit_command.clone();
+        let mut open = true;
+        let mut answer = None;
+        egui::Window::new("确认命令")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("要执行这条命令吗？");
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                    ui.label(egui::RichText::new(&command).monospace());
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, "允许", true) {
+                        answer = Some(true);
+                    }
+                    if ui.button("拒绝").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        if !open {
+            answer = Some(false);
+        }
+        if let Some(allow) = answer {
+            self.answer_permit(allow);
+        }
+    }
+
+    fn answer_permit(&mut self, allow: bool) {
+        if let Some(tx) = self.permit_tx.take() {
+            let _ = tx.send(allow);
+        }
+        self.permit_command.clear();
+    }
+
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(confirm) = self.confirm.clone() else {
             return;
@@ -1242,6 +1609,8 @@ impl App {
                     Confirm::Bot(_) => "删除这个 Bot 和它的对话？它也会离开所有群组。指定的文件夹不会删除。",
                     Confirm::Group(_) => "删除这个群组、里面的对话和放入的文件？指定的文件夹不会删除。",
                     Confirm::Chat(_) => "删除和这个 Bot 的全部对话？记录会从本机去掉，Bot 还在。",
+                    Confirm::Mcp(_) => "删除这个 MCP 服务？正在使用它的对话会在下次调用时看不到这些工具。",
+                    Confirm::Trigger(_) => "删除这个触发器？已经发出的对话还在。",
                 });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -1263,29 +1632,57 @@ impl App {
             return;
         }
         let text = self.input.trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() && self.pending_files.is_empty() {
             return;
         }
         let bot_id = self.chat_id.clone();
         if bot_id.is_empty() {
             return;
         }
-        let prepared = match chat::prepare(&self.store, &bot_id, &text) {
+        let files = std::mem::take(&mut self.pending_files);
+        let prepared = match chat::prepare_with(&self.store, &bot_id, &text, &files) {
             Ok(prepared) => prepared,
             Err(err) => {
+                self.pending_files = files;
                 self.set_err(err);
                 return;
             }
         };
         self.input.clear();
         self.messages = chat::load(&self.store, &bot_id).unwrap_or_default();
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let result = chat::run(prepared, http_client::send);
-            let _ = tx.send(result);
-        });
+        let rx = spawn_work(move |status, confirm| chat::run_with(prepared, http_client::send, status, confirm));
+        self.work_status.clear();
         self.job = Some(Job::Chat { bot_id, rx });
         self.clear_notice();
+    }
+
+    fn pick_attachments(&mut self) {
+        let Some(paths) = rfd::FileDialog::new()
+            .set_title("添加文件")
+            .add_filter("图片和文档", &["png", "jpg", "jpeg", "gif", "webp", "pdf", "docx", "txt", "md", "csv", "json"])
+            .pick_files()
+        else {
+            return;
+        };
+        for path in paths {
+            if self.pending_files.len() >= 4 {
+                self.set_err("一次最多添加 4 个文件");
+                break;
+            }
+            let name = path.file_name().and_then(|item| item.to_str()).unwrap_or("file").to_string();
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    self.set_err(format!("无法读取文件：{err}"));
+                    continue;
+                }
+            };
+            if let Err(err) = crate::documents::accept(&name, bytes.len() as u64) {
+                self.set_err(err);
+                continue;
+            }
+            self.pending_files.push((name, bytes));
+        }
     }
 
     fn start_probe(&mut self, kind: ProbeKind, from_provider_form: bool) {
@@ -1337,8 +1734,9 @@ impl App {
         self.models.clear();
         self.view = View::Main;
         self.activity = match nav {
-            Nav::NewProvider | Nav::Provider(_) => Activity::Providers,
+            Nav::NewProvider | Nav::NewSearch | Nav::Provider(_) | Nav::NewMcp | Nav::Mcp(_) => Activity::Providers,
             Nav::NewBot | Nav::Bot(_) => Activity::Bots,
+            Nav::NewTrigger | Nav::Trigger(_) => Activity::Triggers,
             Nav::Chat(_) | Nav::Group(_) | Nav::NewGroup if self.activity == Activity::Explorer => Activity::Explorer,
             Nav::Chat(_) | Nav::Group(_) | Nav::NewGroup => Activity::Talk,
         };
@@ -1347,6 +1745,14 @@ impl App {
                 let draft = Provider::draft("openai");
                 self.provider_form = draft.clone();
                 self.provider_base = draft;
+                self.panel = Panel::Provider;
+            }
+            Nav::NewSearch => {
+                let mut draft = Provider::draft("brave");
+                draft.task = "search".into();
+                self.provider_form = draft.clone();
+                self.provider_base = draft;
+                self.models.clear();
                 self.panel = Panel::Provider;
             }
             Nav::NewBot => {
@@ -1370,11 +1776,35 @@ impl App {
                     self.panel = Panel::Bot;
                 }
             }
+            Nav::NewMcp => {
+                self.fill_mcp(mcp::draft());
+                self.panel = Panel::Mcp;
+            }
+            Nav::Mcp(id) => {
+                if let Some(server) = self.mcp_servers.iter().find(|item| item.id == id).cloned() {
+                    self.fill_mcp(server);
+                    self.panel = Panel::Mcp;
+                }
+            }
+            Nav::NewTrigger => {
+                let draft = trigger::draft();
+                self.trigger_form = draft.clone();
+                self.trigger_base = draft;
+                self.panel = Panel::Trigger;
+            }
+            Nav::Trigger(id) => {
+                if let Some(item) = self.triggers.iter().find(|item| item.id == id).cloned() {
+                    self.trigger_form = item.clone();
+                    self.trigger_base = item;
+                    self.panel = Panel::Trigger;
+                }
+            }
             Nav::Chat(id) => {
                 if self.bots.iter().any(|item| item.id == id) {
                     self.chat_id = id.clone();
                     self.messages = chat::load(&self.store, &id).unwrap_or_default();
                     self.input.clear();
+                    self.pending_files.clear();
                     self.focus_input = true;
                     self.panel = Panel::Chat;
                     let folder = self.bots.iter().find(|item| item.id == id).map(|item| item.folder.clone()).unwrap_or_default();
@@ -1405,7 +1835,9 @@ impl App {
             Nav::Bot(id) => self.panel == Panel::Bot && self.bot_form.id == *id,
             Nav::Chat(id) => self.panel == Panel::Chat && self.chat_id == *id,
             Nav::Group(id) => self.panel == Panel::Group && self.group_id == *id,
-            Nav::NewProvider | Nav::NewBot | Nav::NewGroup => false,
+            Nav::Mcp(id) => self.panel == Panel::Mcp && self.mcp_form.id == *id,
+            Nav::Trigger(id) => self.panel == Panel::Trigger && self.trigger_form.id == *id,
+            Nav::NewProvider | Nav::NewSearch | Nav::NewBot | Nav::NewGroup | Nav::NewMcp | Nav::NewTrigger => false,
         }
     }
 
@@ -1414,6 +1846,8 @@ impl App {
             Panel::Provider => self.save_provider(),
             Panel::Bot => self.save_bot(),
             Panel::Group => self.save_group(),
+            Panel::Mcp => self.save_mcp(),
+            Panel::Trigger => self.save_trigger(),
             Panel::Home | Panel::Chat => Ok(()),
         }
     }
@@ -1424,6 +1858,338 @@ impl App {
         self.provider_form = saved.clone();
         self.provider_base = saved;
         Ok(())
+    }
+
+    fn show_mcp(&mut self, ui: &mut egui::Ui) {
+        page(ui, "mcp-form", |ui| self.mcp_form_body(ui));
+    }
+
+    fn mcp_form_body(&mut self, ui: &mut egui::Ui) {
+        ui.heading(if self.mcp_form.id.is_empty() { "添加 MCP 服务" } else { "MCP 服务" });
+        ui.add_space(4.0);
+        let mut save = false;
+        let mut cancel = false;
+        let mut remove = false;
+        ui.horizontal_wrapped(|ui| {
+            save = primary_button(ui, "保存", true);
+            if ui.button("取消").clicked() {
+                cancel = true;
+            }
+            if !self.mcp_form.id.is_empty() && ui.button("删除").clicked() {
+                remove = true;
+            }
+        });
+        group_title(ui, "常规");
+        field(ui, "名字", &mut self.mcp_form.name, false, "例如：文件服务");
+        field(ui, "命令", &mut self.mcp_form.command, false, "例如：npx 或一个可执行文件");
+        setting_label(ui, "参数");
+        ui.add(
+            egui::TextEdit::multiline(&mut self.mcp_args)
+                .desired_rows(4)
+                .desired_width(f32::INFINITY)
+                .hint_text("一行一个参数"),
+        );
+        setting_label(ui, "环境变量");
+        ui.add(
+            egui::TextEdit::multiline(&mut self.mcp_env)
+                .desired_rows(4)
+                .desired_width(f32::INFINITY)
+                .hint_text("一行一个，写成 名字=值。不会写入模型密钥"),
+        );
+        ui.checkbox(&mut self.mcp_form.enabled, "启用");
+        note(ui, "只支持本机 stdio。Bot 打开 MCP 开关后，下次说话会启动已启用的服务。");
+        if save {
+            match self.save_mcp() {
+                Ok(()) => self.set_ok("已保存"),
+                Err(err) => self.set_err(err),
+            }
+        }
+        if cancel {
+            self.abandon();
+        }
+        if remove {
+            self.confirm = Some(Confirm::Mcp(self.mcp_form.id.clone()));
+        }
+    }
+
+    fn fill_mcp(&mut self, server: Server) {
+        self.mcp_args = server.args.join("\n");
+        self.mcp_env = server.env.iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join("\n");
+        self.mcp_args_base = self.mcp_args.clone();
+        self.mcp_env_base = self.mcp_env.clone();
+        self.mcp_base = server.clone();
+        self.mcp_form = server;
+    }
+
+    fn save_mcp(&mut self) -> Result<(), String> {
+        let mut server = self.mcp_form.clone();
+        server.args = self.mcp_args.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect();
+        server.env.clear();
+        for line in self.mcp_env.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                return Err("环境变量要写成 名字=值".into());
+            };
+            server.env.insert(key.trim().to_string(), value.to_string());
+        }
+        let saved = mcp::upsert(&self.store, server)?;
+        self.mcp_servers = mcp::load(&self.store)?;
+        self.fill_mcp(saved);
+        Ok(())
+    }
+
+    fn show_trigger(&mut self, ui: &mut egui::Ui) {
+        page(ui, "trigger-form", |ui| self.trigger_form_body(ui));
+    }
+
+    fn trigger_form_body(&mut self, ui: &mut egui::Ui) {
+        ui.heading(if self.trigger_form.id.is_empty() { "新建触发器" } else { "触发器" });
+        ui.add_space(4.0);
+        let mut save = false;
+        let mut cancel = false;
+        let mut remove = false;
+        ui.horizontal_wrapped(|ui| {
+            save = primary_button(ui, "保存", true);
+            if ui.button("取消").clicked() {
+                cancel = true;
+            }
+            if !self.trigger_form.id.is_empty() && ui.button("删除").clicked() {
+                remove = true;
+            }
+        });
+        let open = match &self.trigger_form.action {
+            Action::TalkToBot { bot_id, .. } if self.bots.iter().any(|bot| bot.id == *bot_id) => {
+                Some(("打开这个对话", Nav::Chat(bot_id.clone())))
+            }
+            Action::TalkInGroup { group_id, .. } if self.groups.iter().any(|group| group.id == *group_id) => {
+                Some(("打开这个群组", Nav::Group(group_id.clone())))
+            }
+            Action::TalkToBot { .. } | Action::TalkInGroup { .. } => None,
+        };
+        if let Some((label, nav)) = open {
+            if ui.link(label).clicked() {
+                self.navigate(nav);
+                return;
+            }
+        }
+        group_title(ui, "常规");
+        field(ui, "名字", &mut self.trigger_form.name, false, "例如：早报");
+        ui.checkbox(&mut self.trigger_form.enabled, "启用");
+        note(ui, &trigger::summary(&self.trigger_form, trigger::local_now()));
+        group_title(ui, "事件");
+        let current_event = trigger::event_kind(&self.trigger_form.event).to_string();
+        let mut picked_event = current_event.clone();
+        setting_label(ui, "种类");
+        egui::ComboBox::from_id_salt("trigger-event")
+            .selected_text(trigger::event_label(&current_event))
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                for (kind, _) in trigger::event_kinds() {
+                    ui.selectable_value(&mut picked_event, (*kind).to_string(), trigger::event_label(kind));
+                }
+            });
+        if picked_event != current_event {
+            trigger::set_event_kind(&mut self.trigger_form.event, &picked_event);
+        }
+        match &mut self.trigger_form.event {
+            trigger::Event::LocalTime { hour, minute } => {
+                setting_label(ui, "时间");
+                ui.horizontal(|ui| {
+                    ui.label("时");
+                    ui.add(egui::DragValue::new(hour).range(0u8..=23));
+                    ui.label("分");
+                    ui.add(egui::DragValue::new(minute).range(0u8..=59));
+                });
+                note(ui, "程序开着时，本地时间到达这一分钟就说一次，同一天不重复。错过了就等下一天。");
+            }
+            trigger::Event::Countdown { seconds } => {
+                setting_label(ui, "秒数");
+                ui.add(egui::DragValue::new(seconds).range(1u64..=trigger::MAX_SECONDS).speed(10.0));
+                note(ui, "从保存并启用时开始计时。到点说一次，然后自动关闭。再次启用会重新计时。");
+            }
+        }
+        group_title(ui, "行为");
+        let current_action = trigger::action_kind(&self.trigger_form.action).to_string();
+        let mut picked_action = current_action.clone();
+        setting_label(ui, "种类");
+        egui::ComboBox::from_id_salt("trigger-action")
+            .selected_text(trigger::action_label(&current_action))
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                for (kind, _) in trigger::action_kinds() {
+                    ui.selectable_value(&mut picked_action, (*kind).to_string(), trigger::action_label(kind));
+                }
+            });
+        if picked_action != current_action {
+            trigger::set_action_kind(&mut self.trigger_form.action, &picked_action);
+        }
+        let bots = self.bots.iter().map(|bot| (bot.id.clone(), bot.name.clone())).collect::<Vec<_>>();
+        let groups = self.groups.iter().map(|group| (group.id.clone(), group.name.clone())).collect::<Vec<_>>();
+        match &mut self.trigger_form.action {
+            Action::TalkToBot { bot_id, text } => {
+                let shown = bots
+                    .iter()
+                    .find(|(id, _)| id == bot_id)
+                    .map(|(_, name)| name.clone())
+                    .unwrap_or_else(|| if bot_id.is_empty() { "未选择".to_string() } else { "Bot 已删除".to_string() });
+                setting_label(ui, "Bot");
+                let mut selected = bot_id.clone();
+                egui::ComboBox::from_id_salt("trigger-bot")
+                    .selected_text(shown)
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut selected, String::new(), "未选择");
+                        for (id, name) in &bots {
+                            ui.selectable_value(&mut selected, id.clone(), name);
+                        }
+                    });
+                if selected != *bot_id {
+                    *bot_id = selected;
+                }
+                setting_label(ui, "要说的话");
+                ui.add(
+                    egui::TextEdit::multiline(text)
+                        .desired_rows(5)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("这句话会记在和这个 Bot 的单聊里"),
+                );
+            }
+            Action::TalkInGroup { group_id, text } => {
+                let shown = groups
+                    .iter()
+                    .find(|(id, _)| id == group_id)
+                    .map(|(_, name)| name.clone())
+                    .unwrap_or_else(|| if group_id.is_empty() { "未选择".to_string() } else { "群组已删除".to_string() });
+                setting_label(ui, "群组");
+                let mut selected = group_id.clone();
+                egui::ComboBox::from_id_salt("trigger-group")
+                    .selected_text(shown)
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut selected, String::new(), "未选择");
+                        for (id, name) in &groups {
+                            ui.selectable_value(&mut selected, id.clone(), name);
+                        }
+                    });
+                if selected != *group_id {
+                    *group_id = selected;
+                }
+                setting_label(ui, "要说的话");
+                ui.add(
+                    egui::TextEdit::multiline(text)
+                        .desired_rows(5)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("没点名时，群里的 Bot 都会回复"),
+                );
+            }
+        }
+        if save {
+            match self.save_trigger() {
+                Ok(()) => self.set_ok("已保存"),
+                Err(err) => self.set_err(err),
+            }
+        }
+        if cancel {
+            self.abandon();
+        }
+        if remove {
+            self.confirm = Some(Confirm::Trigger(self.trigger_form.id.clone()));
+        }
+    }
+
+    fn save_trigger(&mut self) -> Result<(), String> {
+        let baseline = if self.trigger_form.id.is_empty() { None } else { Some(self.trigger_base.clone()) };
+        let saved = trigger::upsert(&self.store, self.trigger_form.clone(), baseline.as_ref(), trigger::local_now())?;
+        self.triggers = trigger::list(&self.store)?;
+        self.trigger_form = saved.clone();
+        self.trigger_base = saved;
+        Ok(())
+    }
+
+    fn tick_triggers(&mut self, ctx: &egui::Context) {
+        if let Some(wait) = trigger::wake_after(&self.triggers) {
+            ctx.request_repaint_after(Duration::from_secs(wait));
+            if trigger::tick(&mut self.triggers, trigger::local_now()) {
+                if let Err(err) = trigger::save(&self.store, &self.triggers) {
+                    self.set_err(err);
+                    if let Ok(items) = trigger::list(&self.store) {
+                        self.triggers = items;
+                    }
+                    self.sync_open_trigger();
+                    return;
+                }
+            }
+        }
+        if self.job.is_none() {
+            self.launch_pending();
+        }
+        self.sync_open_trigger();
+    }
+
+    fn sync_open_trigger(&mut self) {
+        if self.panel != Panel::Trigger || self.dirty() || self.trigger_form.id.is_empty() {
+            return;
+        }
+        if let Some(saved) = self.triggers.iter().find(|item| item.id == self.trigger_form.id).cloned() {
+            self.trigger_form = saved.clone();
+            self.trigger_base = saved;
+        }
+    }
+
+    fn launch_pending(&mut self) {
+        let ids = trigger::pending_ids(&self.triggers);
+        for id in ids {
+            if self.job.is_some() {
+                return;
+            }
+            match self.launch_trigger(&id) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(err) => self.set_err(err),
+            }
+        }
+    }
+
+    /// 把已经到点的这句话送出去。返回是否因此开始了网络请求。
+    fn launch_trigger(&mut self, id: &str) -> Result<bool, String> {
+        let Some(trigger) = self.triggers.iter().find(|item| item.id == id).cloned() else {
+            return Ok(false);
+        };
+        if !trigger.pending {
+            return Ok(false);
+        }
+        let snapshot = self.triggers.clone();
+        if !trigger::clear_pending(&mut self.triggers, id) {
+            return Ok(false);
+        }
+        if let Err(err) = trigger::save(&self.store, &self.triggers) {
+            self.triggers = snapshot;
+            return Err(err);
+        }
+        let name = trigger.name;
+        match trigger.action {
+            Action::TalkToBot { bot_id, text } => {
+                let prepared = chat::prepare(&self.store, &bot_id, &text).map_err(|err| format!("触发器「{name}」：{err}"))?;
+                if self.panel == Panel::Chat && self.chat_id == bot_id {
+                    self.messages = chat::load(&self.store, &bot_id).unwrap_or_default();
+                }
+                let rx = spawn_work(move |status, confirm| chat::run_with(prepared, http_client::send, status, confirm));
+                self.work_status.clear();
+                self.job = Some(Job::Chat { bot_id, rx });
+                self.set_ok(format!("已触发「{name}」"));
+                Ok(true)
+            }
+            Action::TalkInGroup { group_id, text } => {
+                let queue = group::post_user(&self.store, &group_id, &text).map_err(|err| format!("触发器「{name}」：{err}"))?;
+                self.reload_group_messages(&group_id);
+                self.set_ok(format!("已触发「{name}」"));
+                self.continue_group(group_id, queue);
+                Ok(self.job.is_some())
+            }
+        }
     }
 
     fn save_bot(&mut self) -> Result<(), String> {
@@ -1446,7 +2212,15 @@ impl App {
             Panel::Group => {
                 self.group_name = self.group_name_base.clone();
                 self.group_folder = self.group_folder_base.clone();
+                self.group_terminal = self.group_terminal_base.clone();
             }
+            Panel::Mcp if self.mcp_form.id.is_empty() => self.panel = Panel::Home,
+            Panel::Mcp => {
+                let server = self.mcp_base.clone();
+                self.fill_mcp(server);
+            }
+            Panel::Trigger if self.trigger_form.id.is_empty() => self.panel = Panel::Home,
+            Panel::Trigger => self.trigger_form = self.trigger_base.clone(),
             Panel::Home | Panel::Chat => {}
         }
         self.clear_notice();
@@ -1461,6 +2235,8 @@ impl App {
             Confirm::Group(id) => group::delete(&self.store, id),
             Confirm::Chat(id) if self.chat_job(id) => Err("这个对话还在回复".into()),
             Confirm::Chat(id) => chat::delete_chat(&self.store, id),
+            Confirm::Mcp(id) => mcp::delete(&self.store, id),
+            Confirm::Trigger(id) => trigger::delete(&self.store, id),
         };
         if deleted.is_ok() {
             if let Confirm::Chat(id) = confirm {
@@ -1473,11 +2249,18 @@ impl App {
             }
         }
         match deleted {
-            Ok(()) => match (providers::list(&self.store), bots::list(&self.store), group::list(&self.store)) {
-                (Ok(providers), Ok(bots), Ok(groups)) => {
+            Ok(()) => match (
+                providers::list(&self.store),
+                bots::list(&self.store),
+                group::list(&self.store),
+                trigger::list(&self.store),
+            ) {
+                (Ok(providers), Ok(bots), Ok(groups), Ok(triggers)) => {
                     self.providers = providers;
                     self.bots = bots;
                     self.groups = groups;
+                    self.triggers = triggers;
+                    self.mcp_servers = mcp::load(&self.store).unwrap_or_default();
                     self.panel = Panel::Home;
                     self.chat_id.clear();
                     self.messages.clear();
@@ -1502,7 +2285,15 @@ impl App {
             Panel::Home | Panel::Chat => false,
             Panel::Provider => self.provider_form != self.provider_base,
             Panel::Bot => self.bot_form != self.bot_base,
-            Panel::Group => self.group_name != self.group_name_base || self.group_folder != self.group_folder_base,
+            Panel::Group => {
+                self.group_name != self.group_name_base
+                    || self.group_folder != self.group_folder_base
+                    || self.group_terminal != self.group_terminal_base
+            }
+            Panel::Mcp => {
+                self.mcp_form != self.mcp_base || self.mcp_args != self.mcp_args_base || self.mcp_env != self.mcp_env_base
+            }
+            Panel::Trigger => self.trigger_form != self.trigger_base,
         }
     }
 
@@ -1535,12 +2326,14 @@ impl App {
         if self.group_id.is_empty() {
             return Ok(());
         }
-        let saved = group::save_settings(&self.store, &self.group_id, &self.group_name, &self.group_folder)?;
+        let saved = group::save_settings(&self.store, &self.group_id, &self.group_name, &self.group_folder, &self.group_terminal)?;
         self.groups = group::list(&self.store)?;
         self.group_name = saved.name.clone();
         self.group_name_base = saved.name;
         self.group_folder = saved.folder.clone();
         self.group_folder_base = saved.folder.clone();
+        self.group_terminal = saved.terminal.clone();
+        self.group_terminal_base = saved.terminal;
         self.reset_browse();
         self.reload_browse(&saved.folder);
         Ok(())
@@ -1555,6 +2348,9 @@ impl App {
         self.group_name_base = group.name;
         self.group_folder = group.folder.clone();
         self.group_folder_base = group.folder.clone();
+        self.group_terminal = group.terminal.clone();
+        self.group_terminal_base = group.terminal.clone();
+        self.pending_files.clear();
         self.reset_browse();
         self.reload_browse(&group.folder);
         let mut error = None;
@@ -1592,6 +2388,8 @@ impl App {
         self.group_name_base.clear();
         self.group_folder.clear();
         self.group_folder_base.clear();
+        self.group_terminal.clear();
+        self.group_terminal_base.clear();
         self.reset_browse();
         self.group_messages.clear();
         self.group_files.clear();
@@ -1941,6 +2739,57 @@ fn bubble(ui: &mut egui::Ui, caption: Option<&str>, text: &str, mine: bool, extr
         });
     });
     ui.add_space(2.0);
+}
+
+fn spawn_work<F>(work: F) -> Receiver<Note>
+where
+    F: FnOnce(&mut dyn FnMut(&str), &mut dyn FnMut(&str) -> Permit) -> Result<Outcome, String> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let tx_status = tx.clone();
+        let tx_ask = tx.clone();
+        let mut status = move |text: &str| {
+            let _ = tx_status.send(Note::Status(text.to_string()));
+        };
+        let mut confirm = move |command: &str| ask_permit(&tx_ask, command);
+        let result = work(&mut status, &mut confirm);
+        let _ = tx.send(Note::Done(result));
+    });
+    rx
+}
+
+fn ask_permit(tx: &Sender<Note>, command: &str) -> Permit {
+    let (reply, answer) = mpsc::channel();
+    if tx.send(Note::Ask { command: command.to_string(), reply }).is_err() {
+        return Permit::Deny;
+    }
+    match answer.recv_timeout(Duration::from_secs(600)) {
+        Ok(true) => Permit::Allow,
+        Ok(false) => Permit::Deny,
+        Err(_) => Permit::Timeout,
+    }
+}
+
+fn is_search_provider(provider: &Provider) -> bool {
+    crate::search::is_kind(&provider.kind) || providers::task_of(&provider.task).ok() == Some("search")
+}
+
+fn terminal_picker(ui: &mut egui::Ui, salt: &str, value: &mut String) {
+    setting_label(ui, "终端权限");
+    let shown = crate::terminal::label(value);
+    egui::ComboBox::from_id_salt(salt)
+        .selected_text(shown)
+        .width(ui.available_width())
+        .show_ui(ui, |ui| {
+            ui.selectable_value(value, String::new(), "关闭");
+            ui.selectable_value(value, "ask".to_string(), "每次确认");
+            ui.selectable_value(value, "allow".to_string(), "直接允许");
+        });
+}
+
+fn attachment_names(items: &[crate::documents::Attachment]) -> String {
+    items.iter().map(|item| item.name.clone()).collect::<Vec<_>>().join("、")
 }
 
 fn working_label(task: &str, name: &str) -> String {

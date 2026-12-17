@@ -33,13 +33,15 @@ pub(super) enum Activity {
     Talk,
     Explorer,
     Bots,
+    Triggers,
     Providers,
 }
 
-const ACTIVITIES: [(Activity, &str); 4] = [
+const ACTIVITIES: [(Activity, &str); 5] = [
     (Activity::Talk, "会话"),
     (Activity::Explorer, "资源管理器"),
     (Activity::Bots, "Bot"),
+    (Activity::Triggers, "触发器"),
     (Activity::Providers, "模型提供方"),
 ];
 
@@ -166,6 +168,7 @@ impl App {
                     Activity::Talk => self.talk_side(ui),
                     Activity::Explorer => self.explorer_side(ui),
                     Activity::Bots => self.bot_side(ui),
+                    Activity::Triggers => self.trigger_side(ui),
                     Activity::Providers => self.provider_side(ui),
                 }
             });
@@ -247,18 +250,62 @@ impl App {
         }
     }
 
+    fn trigger_side(&mut self, ui: &mut egui::Ui) {
+        let add = side_title(ui, "触发器", Some("新建触发器"));
+        let current = if self.panel == Panel::Trigger { self.trigger_form.id.clone() } else { String::new() };
+        let now = crate::trigger::local_now();
+        let rows = self
+            .triggers
+            .iter()
+            .map(|item| (item.id.clone(), item.name.clone(), crate::trigger::summary(item, now)))
+            .collect::<Vec<_>>();
+        let mut nav = if add { Some(Nav::NewTrigger) } else { None };
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if rows.is_empty() {
+                side_hint(ui, "点标题右边的「+」新建触发器");
+            }
+            for (id, name, detail) in &rows {
+                if list_item(ui, Mark::None, name, detail, current == *id).clicked() {
+                    nav = Some(Nav::Trigger(id.clone()));
+                }
+            }
+        });
+        if let Some(nav) = nav {
+            self.navigate(nav);
+        }
+    }
+
     fn provider_side(&mut self, ui: &mut egui::Ui) {
         let add = side_title(ui, "模型提供方", Some("添加模型提供方"));
         let current = if self.panel == Panel::Provider { self.provider_form.id.clone() } else { String::new() };
         let rows = self
             .providers
             .iter()
+            .filter(|item| !super::is_search_provider(item))
+            .map(|item| {
+                let detail = format!("{} · {}", providers::kind_label(&item.kind), providers::task_label(&item.task));
+                (item.id.clone(), item.name.clone(), detail)
+            })
+            .collect::<Vec<_>>();
+        let search_rows = self
+            .providers
+            .iter()
+            .filter(|item| super::is_search_provider(item))
             .map(|item| {
                 let detail = format!("{} · {}", providers::kind_label(&item.kind), providers::task_label(&item.task));
                 (item.id.clone(), item.name.clone(), detail)
             })
             .collect::<Vec<_>>();
         let mut nav = if add { Some(Nav::NewProvider) } else { None };
+        let current_mcp = if self.panel == Panel::Mcp { self.mcp_form.id.clone() } else { String::new() };
+        let mcp_rows = self
+            .mcp_servers
+            .iter()
+            .map(|item| {
+                let detail = if item.enabled { "已启用".to_string() } else { "已停用".to_string() };
+                (item.id.clone(), item.name.clone(), detail)
+            })
+            .collect::<Vec<_>>();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if rows.is_empty() {
                 side_hint(ui, "点标题右边的「+」添加提供方");
@@ -266,6 +313,30 @@ impl App {
             for (id, name, detail) in &rows {
                 if list_item(ui, Mark::None, name, detail, current == *id).clicked() {
                     nav = Some(Nav::Provider(id.clone()));
+                }
+            }
+            ui.add_space(12.0);
+            if side_title(ui, "搜索提供方", Some("添加搜索提供方")) {
+                nav = Some(Nav::NewSearch);
+            }
+            if search_rows.is_empty() {
+                side_hint(ui, "点「+」添加 Brave、Tavily 或 SearXNG。保存后到 Bot 的「联网搜索」里选用。");
+            }
+            for (id, name, detail) in &search_rows {
+                if list_item(ui, Mark::None, name, detail, current == *id).clicked() {
+                    nav = Some(Nav::Provider(id.clone()));
+                }
+            }
+            ui.add_space(12.0);
+            if side_title(ui, "MCP 服务", Some("添加 MCP 服务")) {
+                nav = Some(Nav::NewMcp);
+            }
+            if mcp_rows.is_empty() {
+                side_hint(ui, "本机 stdio 服务。添加后，在 Bot 里打开 MCP 开关。");
+            }
+            for (id, name, detail) in &mcp_rows {
+                if list_item(ui, Mark::None, name, detail, current_mcp == *id).clicked() {
+                    nav = Some(Nav::Mcp(id.clone()));
                 }
             }
         });
@@ -302,7 +373,14 @@ impl App {
     fn busy_label(&self) -> Option<String> {
         match self.job.as_ref()? {
             Job::Chat { bot_id, .. } | Job::Group { bot_id, .. } => {
-                Some(working_label(self.provider_task(bot_id), &self.bot_label(bot_id)))
+                let name = self.bot_label(bot_id);
+                if self.permit_tx.is_some() {
+                    Some(format!("{name} 等待确认命令…"))
+                } else if self.work_status.is_empty() {
+                    Some(working_label(self.provider_task(bot_id), &name))
+                } else {
+                    Some(format!("{name} {}", self.work_status))
+                }
             }
             Job::Probe { kind: ProbeKind::Test, .. } => Some("正在测试连接…".into()),
             Job::Probe { kind: ProbeKind::Models, .. } => Some("正在读取模型…".into()),
@@ -403,6 +481,11 @@ fn activity_icon(painter: &egui::Painter, c: egui::Pos2, activity: Activity, col
             painter.circle_filled(c + vec2(4.0, 2.5), 1.8, color);
             painter.line_segment([c + vec2(0.0, -4.0), c + vec2(0.0, -8.0)], stroke);
             painter.circle_filled(c + vec2(0.0, -9.5), 1.8, color);
+        }
+        Activity::Triggers => {
+            painter.circle_stroke(c, 8.0, stroke);
+            painter.line_segment([c, c + vec2(0.0, -4.5)], stroke);
+            painter.line_segment([c, c + vec2(3.2, 2.2)], stroke);
         }
         Activity::Providers => {
             outline(vec2(-7.0, -3.0), vec2(7.0, 5.0), 2);

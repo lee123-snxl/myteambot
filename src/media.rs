@@ -242,6 +242,7 @@ pub(crate) fn authed(provider: &Provider, method: &str, url: String, body: Optio
         body,
         timeout_secs: providers::CHAT_TIMEOUT_SECS,
         max_bytes: MAX_BYTES,
+        redirects: 0,
     })
 }
 

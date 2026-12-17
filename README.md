@@ -31,8 +31,19 @@ Windows, Rust, and the Visual Studio 2022 C++ toolchain. From the repository roo
 powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The script runs tests, then a release build, and copies the executable to `dist\LocalBot.exe`.
+The script runs tests, builds the release GUI executable, and creates the per-user installer when Inno Setup 6 is installed. Outputs are `dist\LocalBot.exe` and `dist\LocalBot-<version>-Setup.exe`.
+
+## Windows installer
+
+Install Inno Setup 6 or 7 and the Visual Studio 2022 C++ toolchain. Then run:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
+```
+
+The installer is per-user and does not require administrator privileges. App data is stored beside the installed executable and is left in place when uninstalling.
 
 ## Docs
 
 Behavior that is already implemented is written in Chinese under [docs/概述.md](docs/概述.md).
+

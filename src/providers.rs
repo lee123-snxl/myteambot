@@ -7,8 +7,8 @@ use crate::store::{self, Store};
 const FILE: &str = "providers.json";
 pub const CHAT_TIMEOUT_SECS: u64 = 120;
 pub const TEST_TIMEOUT_SECS: u64 = 20;
-pub const KINDS: &[&str] = &["openai", "anthropic", "gemini", "ollama", "azure"];
-pub const TASKS: &[&str] = &["chat", "image", "speech", "video"];
+pub const KINDS: &[&str] = &["openai", "anthropic", "gemini", "ollama", "azure", "brave", "tavily", "searxng"];
+pub const TASKS: &[&str] = &["chat", "image", "speech", "video", "search"];
 
 #[derive(Debug, Clone, Copy)]
 pub struct Preset {
@@ -50,9 +50,52 @@ fn is_chat_task(task: &str) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImagePart {
+    pub media_type: String,
+    pub data: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelReply {
+    pub text: String,
+    pub calls: Vec<ToolCall>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Turn {
     pub role: String,
     pub content: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub images: Vec<ImagePart>,
+}
+
+impl Turn {
+    pub fn text(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: String::new(),
+            tool_name: String::new(),
+            images: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +166,9 @@ pub fn presets() -> &'static [Preset] {
         Preset { group: "生图、语音、视频", name: "Gemini 生图", kind: "gemini", base_url: "https://generativelanguage.googleapis.com/v1beta", model: "imagen-4.0-generate-001", api_version: "", task: "image", voice: "" },
         Preset { group: "生图、语音、视频", name: "Gemini 语音", kind: "gemini", base_url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-2.5-flash-preview-tts", api_version: "", task: "speech", voice: "Kore" },
         Preset { group: "生图、语音、视频", name: "Gemini 视频", kind: "gemini", base_url: "https://generativelanguage.googleapis.com/v1beta", model: "veo-3.0-generate-001", api_version: "", task: "video", voice: "" },
+        Preset { group: "搜索", name: "Brave Search", kind: "brave", base_url: "https://api.search.brave.com", model: "", api_version: "", task: "search", voice: "" },
+        Preset { group: "搜索", name: "Tavily", kind: "tavily", base_url: "https://api.tavily.com", model: "", api_version: "", task: "search", voice: "" },
+        Preset { group: "搜索", name: "SearXNG", kind: "searxng", base_url: "http://127.0.0.1:8080", model: "", api_version: "", task: "search", voice: "" },
     ]
 }
 
@@ -132,6 +178,7 @@ pub fn task_of(task: &str) -> Result<&'static str, String> {
         "image" => Ok("image"),
         "speech" => Ok("speech"),
         "video" => Ok("video"),
+        "search" => Ok("search"),
         _ => Err("不支持的用途".into()),
     }
 }
@@ -142,13 +189,16 @@ pub fn task_label(task: &str) -> &'static str {
         "image" => "生图",
         "speech" => "语音",
         "video" => "视频",
+        "search" => "搜索",
         _ => "未知",
     }
 }
 
 pub fn supports_task(kind: &str, task: &str) -> bool {
+    let search = crate::search::is_kind(kind);
     match task_of(task) {
-        Ok("chat") => true,
+        Ok("search") => search,
+        Ok("chat") => !search,
         Ok("image" | "speech" | "video") => matches!(kind, "openai" | "azure" | "gemini"),
         _ => false,
     }
@@ -161,6 +211,9 @@ pub fn kind_label(kind: &str) -> &'static str {
         "gemini" => "Google Gemini",
         "ollama" => "Ollama",
         "azure" => "Azure OpenAI",
+        "brave" => "Brave Search",
+        "tavily" => "Tavily",
+        "searxng" => "SearXNG",
         _ => "未知",
     }
 }
@@ -171,6 +224,9 @@ pub fn default_base(kind: &str) -> &'static str {
         "gemini" => "https://generativelanguage.googleapis.com/v1beta",
         "ollama" => "http://127.0.0.1:11434",
         "azure" => "https://example.openai.azure.com",
+        "brave" => "https://api.search.brave.com",
+        "tavily" => "https://api.tavily.com",
+        "searxng" => "http://127.0.0.1:8080",
         _ => "https://api.openai.com/v1",
     }
 }
@@ -188,7 +244,9 @@ pub fn change_kind(form: &mut Provider, new_kind: &str) {
     }
     form.kind = new_kind.to_string();
     form.models.clear();
-    if !supports_task(&form.kind, &form.task) {
+    if crate::search::is_kind(new_kind) {
+        form.task = "search".into();
+    } else if !supports_task(&form.kind, &form.task) {
         form.task.clear();
     }
 }
@@ -325,6 +383,10 @@ pub fn save_models(store: &Store, id: &str, models: Vec<String>) -> Result<Provi
 }
 
 pub fn build_chat_request(provider: &Provider, system: &str, turns: &[Turn]) -> Result<HttpRequest, String> {
+    build_chat_with(provider, system, turns, &[])
+}
+
+pub fn build_chat_with(provider: &Provider, system: &str, turns: &[Turn], tools: &[ToolSpec]) -> Result<HttpRequest, String> {
     check_base(&without_query(&provider.base_url))?;
     let model = provider.model.trim();
     if model.is_empty() {
@@ -344,7 +406,7 @@ pub fn build_chat_request(provider: &Provider, system: &str, turns: &[Turn]) -> 
             let url = openai_chat_url(&provider.base_url)?;
             let mut headers = Vec::new();
             push_bearer(&mut headers, &provider.api_key);
-            (url, headers, openai_body(model, system, &usable))
+            (url, headers, openai_body(model, system, &usable, tools))
         }
         "azure" => {
             let url = azure_chat_url(&provider.base_url, model, &provider.api_version)?;
@@ -352,7 +414,7 @@ pub fn build_chat_request(provider: &Provider, system: &str, turns: &[Turn]) -> 
             if !provider.api_key.is_empty() {
                 headers.push(("api-key".into(), provider.api_key.clone()));
             }
-            (url, headers, openai_body(model, system, &usable))
+            (url, headers, openai_body(model, system, &usable, tools))
         }
         "anthropic" => {
             let url = anthropic_messages_url(&provider.base_url)?;
@@ -360,11 +422,11 @@ pub fn build_chat_request(provider: &Provider, system: &str, turns: &[Turn]) -> 
             if !provider.api_key.is_empty() {
                 headers.push(("x-api-key".into(), provider.api_key.clone()));
             }
-            (url, headers, anthropic_body(model, system, &usable))
+            (url, headers, anthropic_body(model, system, &usable, tools))
         }
         "gemini" => {
             let url = gemini_generate_url(&provider.base_url, model, &provider.api_key)?;
-            (url, Vec::new(), gemini_body(system, &usable))
+            (url, Vec::new(), gemini_body(system, &usable, tools))
         }
         _ => return Err("不支持的接口类型".into()),
     };
@@ -376,37 +438,29 @@ pub fn build_chat_request(provider: &Provider, system: &str, turns: &[Turn]) -> 
         body: Some(body),
         timeout_secs: CHAT_TIMEOUT_SECS,
         max_bytes: 0,
+        redirects: 0,
     })
 }
 
 pub fn complete_turns<F>(
     provider: &Provider,
     system: &str,
-    mut turns: Vec<Turn>,
+    turns: Vec<Turn>,
     root: &str,
-    mut transport: F,
+    transport: F,
 ) -> Result<(String, crate::usage::Usage), String>
 where
     F: FnMut(&HttpRequest) -> Result<HttpResponse, String>,
 {
-    let mut spent = crate::usage::Usage::default();
-    for _ in 0..crate::folder::MAX_PASSES {
-        let request = build_chat_request(provider, system, &turns)?;
-        let response = transport(&request)?;
-        let text = parse_chat_response(&provider.kind, response.status, &response.body)?;
-        spent.add(crate::usage::from_chat(&provider.kind, &response.body));
-        if root.trim().is_empty() {
-            return Ok((text, spent));
-        }
-        match crate::folder::round(root, &text)? {
-            crate::folder::Round::Done(answer) => return Ok((answer, spent)),
-            crate::folder::Round::Continue(note) => {
-                turns.push(Turn { role: "assistant".into(), content: text });
-                turns.push(Turn { role: "user".into(), content: note });
-            }
-        }
-    }
-    Err("读取文件夹的次数过多".into())
+    let session = crate::tools::Session {
+        root: root.to_string(),
+        search: None,
+        terminal: String::new(),
+        mcp: false,
+        mcp_tools: Vec::new(),
+        note: String::new(),
+    };
+    crate::tools::run(provider, system, turns, &session, transport, |_| {}, |_| crate::tools::Permit::Allow)
 }
 
 pub fn build_models_request(provider: &Provider) -> Result<HttpRequest, String> {
@@ -446,30 +500,112 @@ pub fn build_models_request(provider: &Provider) -> Result<HttpRequest, String> 
         body: None,
         timeout_secs: TEST_TIMEOUT_SECS,
         max_bytes: 0,
+        redirects: 0,
     })
 }
 
 pub fn parse_chat_response(kind: &str, status: u16, body: &str) -> Result<String, String> {
+    let reply = parse_model_reply(kind, status, body)?;
+    let text = reply.text.trim().to_string();
+    if text.is_empty() && reply.calls.is_empty() {
+        Err("模型没有返回文本".into())
+    } else {
+        Ok(text)
+    }
+}
+
+pub fn parse_model_reply(kind: &str, status: u16, body: &str) -> Result<ModelReply, String> {
     if !(200..300).contains(&status) {
         return Err(format!("请求失败（{status}）：{}", clip(&error_message(body))));
     }
     let value: Value = serde_json::from_str(body).map_err(|_| "模型返回的不是 JSON".to_string())?;
-    let text = match kind {
-        "anthropic" => join_text(value.pointer("/content"), "text"),
+    let (text, calls) = match kind {
+        "anthropic" => (join_text(value.pointer("/content"), "text"), anthropic_calls(&value)),
         "gemini" => {
             if let Some(reason) = value.pointer("/promptFeedback/blockReason").and_then(|item| item.as_str()) {
                 return Err(format!("请求被拦截：{reason}"));
             }
-            join_text(value.pointer("/candidates/0/content/parts"), "text")
+            (join_text(value.pointer("/candidates/0/content/parts"), "text"), gemini_calls(&value))
         }
-        "openai" | "ollama" | "azure" => openai_text(&value),
+        "openai" | "ollama" | "azure" => (openai_text(&value), openai_calls(&value)),
         _ => return Err("不支持的接口类型".into()),
     };
-    let text = text.trim().to_string();
-    if text.is_empty() {
-        Err("模型没有返回文本".into())
-    } else {
-        Ok(text)
+    Ok(ModelReply { text, calls })
+}
+
+fn openai_calls(value: &Value) -> Vec<ToolCall> {
+    let Some(Value::Array(items)) = value.pointer("/choices/0/message/tool_calls") else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let name = item.pointer("/function/name").and_then(|value| value.as_str()).unwrap_or("").trim();
+            if name.is_empty() {
+                return None;
+            }
+            let id = item.get("id").and_then(|value| value.as_str()).unwrap_or("").trim();
+            Some(ToolCall {
+                id: if id.is_empty() { format!("call-{index}") } else { id.to_string() },
+                name: name.to_string(),
+                arguments: item.pointer("/function/arguments").map(json_text).unwrap_or_else(|| "{}".into()),
+            })
+        })
+        .collect()
+}
+
+fn anthropic_calls(value: &Value) -> Vec<ToolCall> {
+    let Some(Value::Array(items)) = value.pointer("/content") else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            if item.get("type").and_then(|value| value.as_str()) != Some("tool_use") {
+                return None;
+            }
+            let name = item.get("name").and_then(|value| value.as_str()).unwrap_or("").trim();
+            if name.is_empty() {
+                return None;
+            }
+            let id = item.get("id").and_then(|value| value.as_str()).unwrap_or("").trim();
+            Some(ToolCall {
+                id: if id.is_empty() { format!("call-{index}") } else { id.to_string() },
+                name: name.to_string(),
+                arguments: item.get("input").map(json_text).unwrap_or_else(|| "{}".into()),
+            })
+        })
+        .collect()
+}
+
+fn gemini_calls(value: &Value) -> Vec<ToolCall> {
+    let Some(Value::Array(items)) = value.pointer("/candidates/0/content/parts") else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let call = item.get("functionCall")?;
+            let name = call.get("name").and_then(|value| value.as_str()).unwrap_or("").trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some(ToolCall {
+                id: format!("call-{index}"),
+                name: name.to_string(),
+                arguments: call.get("args").map(json_text).unwrap_or_else(|| "{}".into()),
+            })
+        })
+        .collect()
+}
+
+fn json_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
     }
 }
 
@@ -505,6 +641,10 @@ where
     F: FnOnce(&HttpRequest) -> Result<HttpResponse, String>,
 {
     let provider = validate(provider.clone())?;
+    if task_of(&provider.task).ok() == Some("search") {
+        crate::search::probe(&provider, transport).map_err(|err| err)?;
+        return Ok(TestReport { ok: true, detail: "已连通".into(), models: Vec::new() });
+    }
     let request = build_models_request(&provider)?;
     match transport(&request) {
         Ok(response) if matches!(response.status, 404 | 405 | 501) => Ok(TestReport {
@@ -622,56 +762,192 @@ pub fn azure_models_url(base: &str, api_version: &str) -> Result<String, String>
 }
 
 fn usable_turns(turns: &[Turn]) -> Vec<&Turn> {
-    let mut out: Vec<&Turn> = turns
-        .iter()
-        .filter(|turn| (turn.role == "user" || turn.role == "assistant") && !turn.content.trim().is_empty())
-        .collect();
+    let mut out: Vec<&Turn> = turns.iter().filter(|turn| keep_turn(turn)).collect();
     if out.len() > 40 {
-        let start = out.len() - 40;
+        let mut start = out.len() - 40;
+        if out[start].role != "user" {
+            if let Some(next) = out.iter().skip(start).position(|turn| turn.role == "user") {
+                start += next;
+            } else if let Some(prev) = out[..start].iter().rposition(|turn| turn.role == "user") {
+                start = prev;
+            }
+        }
         out = out.split_off(start);
     }
-    while out.first().map(|turn| turn.role == "assistant").unwrap_or(false) {
+    while out.first().is_some_and(|turn| turn.role != "user") {
         out.remove(0);
     }
     out
 }
 
-fn openai_body(model: &str, system: &str, turns: &[&Turn]) -> String {
+fn keep_turn(turn: &Turn) -> bool {
+    if turn.role == "tool" {
+        return !turn.tool_call_id.is_empty() || !turn.tool_name.is_empty();
+    }
+    if turn.role == "assistant" && !turn.tool_calls.is_empty() {
+        return true;
+    }
+    (turn.role == "user" || turn.role == "assistant") && (!turn.content.trim().is_empty() || !turn.images.is_empty())
+}
+
+fn openai_body(model: &str, system: &str, turns: &[&Turn], tools: &[ToolSpec]) -> String {
     let mut messages = Vec::new();
     if !system.is_empty() {
         messages.push(json!({"role": "system", "content": system}));
     }
     for turn in turns {
-        messages.push(json!({"role": turn.role, "content": turn.content}));
+        messages.push(openai_message(turn));
     }
-    json!({"model": model, "messages": messages}).to_string()
+    let mut body = json!({"model": model, "messages": messages});
+    if !tools.is_empty() {
+        body["tools"] = json!(tools.iter().map(openai_tool).collect::<Vec<_>>());
+    }
+    body.to_string()
 }
 
-fn anthropic_body(model: &str, system: &str, turns: &[&Turn]) -> String {
-    let messages: Vec<_> = turns
-        .iter()
-        .map(|turn| json!({"role": turn.role, "content": turn.content}))
-        .collect();
+fn openai_tool(tool: &ToolSpec) -> Value {
+    json!({"type": "function", "function": {"name": tool.name, "description": tool.description, "parameters": tool.parameters}})
+}
+
+fn openai_message(turn: &Turn) -> Value {
+    if turn.role == "tool" {
+        return json!({"role": "tool", "tool_call_id": turn.tool_call_id, "content": openai_content(&turn.content, &turn.images)});
+    }
+    if turn.role == "assistant" && !turn.tool_calls.is_empty() {
+        let calls = turn
+            .tool_calls
+            .iter()
+            .map(|call| json!({"id": call.id, "type": "function", "function": {"name": call.name, "arguments": call.arguments}}))
+            .collect::<Vec<_>>();
+        let content = if turn.content.trim().is_empty() { Value::Null } else { json!(turn.content) };
+        return json!({"role": "assistant", "content": content, "tool_calls": calls});
+    }
+    json!({"role": turn.role, "content": openai_content(&turn.content, &turn.images)})
+}
+
+fn openai_content(text: &str, images: &[ImagePart]) -> Value {
+    if images.is_empty() {
+        return json!(text);
+    }
+    let mut parts = Vec::new();
+    if !text.trim().is_empty() {
+        parts.push(json!({"type": "text", "text": text}));
+    }
+    for image in images {
+        let url = format!("data:{};base64,{}", image.media_type, image.data);
+        parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
+    }
+    json!(parts)
+}
+
+fn anthropic_body(model: &str, system: &str, turns: &[&Turn], tools: &[ToolSpec]) -> String {
+    let mut messages = Vec::new();
+    let mut index = 0;
+    while index < turns.len() {
+        if turns[index].role == "tool" {
+            let mut content = Vec::new();
+            while index < turns.len() && turns[index].role == "tool" {
+                content.push(anthropic_result(turns[index]));
+                index += 1;
+            }
+            messages.push(json!({"role": "user", "content": content}));
+            continue;
+        }
+        messages.push(anthropic_message(turns[index]));
+        index += 1;
+    }
     let mut body = json!({"model": model, "max_tokens": 4096, "messages": messages});
     if !system.is_empty() {
         body["system"] = json!(system);
     }
+    if !tools.is_empty() {
+        body["tools"] = json!(tools.iter().map(|tool| json!({"name": tool.name, "description": tool.description, "input_schema": tool.parameters})).collect::<Vec<_>>());
+    }
     body.to_string()
 }
 
-fn gemini_body(system: &str, turns: &[&Turn]) -> String {
-    let contents: Vec<_> = turns
-        .iter()
-        .map(|turn| {
-            let role = if turn.role == "assistant" { "model" } else { "user" };
-            json!({"role": role, "parts": [{"text": turn.content}]})
-        })
-        .collect();
+fn anthropic_message(turn: &Turn) -> Value {
+    if turn.role == "assistant" && !turn.tool_calls.is_empty() {
+        let mut content = Vec::new();
+        if !turn.content.trim().is_empty() {
+            content.push(json!({"type": "text", "text": turn.content}));
+        }
+        for call in &turn.tool_calls {
+            let input = serde_json::from_str::<Value>(&call.arguments).unwrap_or_else(|_| json!({}));
+            content.push(json!({"type": "tool_use", "id": call.id, "name": call.name, "input": input}));
+        }
+        return json!({"role": "assistant", "content": content});
+    }
+    json!({"role": if turn.role == "assistant" { "assistant" } else { "user" }, "content": anthropic_content(&turn.content, &turn.images)})
+}
+
+fn anthropic_result(turn: &Turn) -> Value {
+    json!({"type": "tool_result", "tool_use_id": turn.tool_call_id, "content": anthropic_content(&turn.content, &turn.images)})
+}
+
+fn anthropic_content(text: &str, images: &[ImagePart]) -> Value {
+    if images.is_empty() {
+        return json!(text);
+    }
+    let mut parts = Vec::new();
+    if !text.trim().is_empty() {
+        parts.push(json!({"type": "text", "text": text}));
+    }
+    for image in images {
+        parts.push(json!({"type": "image", "source": {"type": "base64", "media_type": image.media_type, "data": image.data}}));
+    }
+    json!(parts)
+}
+
+fn gemini_body(system: &str, turns: &[&Turn], tools: &[ToolSpec]) -> String {
+    let mut contents = Vec::new();
+    let mut index = 0;
+    while index < turns.len() {
+        if turns[index].role == "tool" {
+            let mut parts = Vec::new();
+            while index < turns.len() && turns[index].role == "tool" {
+                let turn = turns[index];
+                parts.push(json!({"functionResponse": {"name": turn.tool_name, "response": {"result": turn.content}}}));
+                for image in &turn.images {
+                    parts.push(json!({"inline_data": {"mime_type": image.media_type, "data": image.data}}));
+                }
+                index += 1;
+            }
+            contents.push(json!({"role": "user", "parts": parts}));
+            continue;
+        }
+        contents.push(gemini_message(turns[index]));
+        index += 1;
+    }
     let mut body = json!({"contents": contents});
     if !system.is_empty() {
         body["systemInstruction"] = json!({"parts": [{"text": system}]});
     }
+    if !tools.is_empty() {
+        body["tools"] = json!([{"functionDeclarations": tools.iter().map(|tool| json!({"name": tool.name, "description": tool.description, "parameters": tool.parameters})).collect::<Vec<_>>()}]);
+    }
     body.to_string()
+}
+
+fn gemini_message(turn: &Turn) -> Value {
+    let role = if turn.role == "assistant" { "model" } else { "user" };
+    let mut parts = Vec::new();
+    if !turn.content.trim().is_empty() || turn.tool_calls.is_empty() {
+        if !turn.content.is_empty() || turn.images.is_empty() {
+            parts.push(json!({"text": turn.content}));
+        }
+    }
+    for image in &turn.images {
+        parts.push(json!({"inline_data": {"mime_type": image.media_type, "data": image.data}}));
+    }
+    for call in &turn.tool_calls {
+        let args = serde_json::from_str::<Value>(&call.arguments).unwrap_or_else(|_| json!({}));
+        parts.push(json!({"functionCall": {"name": call.name, "args": args}}));
+    }
+    if parts.is_empty() {
+        parts.push(json!({"text": ""}));
+    }
+    json!({"role": role, "parts": parts})
 }
 
 fn openai_text(value: &Value) -> String {
