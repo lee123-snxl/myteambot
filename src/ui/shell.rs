@@ -5,27 +5,27 @@ use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, Sense, Strok
 use super::{working_label, App, Job, Nav, Panel, ProbeKind, View};
 use crate::providers;
 
-pub(super) const ACTIVITY_BG: Color32 = Color32::from_rgb(24, 24, 24);
-pub(super) const SIDE_BG: Color32 = Color32::from_rgb(24, 24, 24);
-pub(super) const EDITOR_BG: Color32 = Color32::from_rgb(31, 31, 31);
-pub(super) const BORDER: Color32 = Color32::from_rgb(43, 43, 43);
-pub(super) const ACCENT: Color32 = Color32::from_rgb(0, 120, 212);
-pub(super) const STATUS_BG: Color32 = Color32::from_rgb(0, 122, 204);
-pub(super) const TEXT: Color32 = Color32::from_rgb(204, 204, 204);
-pub(super) const BRIGHT: Color32 = Color32::from_rgb(240, 240, 240);
-pub(super) const MUTED: Color32 = Color32::from_rgb(157, 157, 157);
-pub(super) const INPUT_BG: Color32 = Color32::from_rgb(49, 49, 49);
-pub(super) const INPUT_BORDER: Color32 = Color32::from_rgb(60, 60, 60);
-pub(super) const HOVER: Color32 = Color32::from_rgb(42, 45, 46);
-pub(super) const SELECTED: Color32 = Color32::from_rgb(4, 57, 94);
-pub(super) const CARD: Color32 = Color32::from_rgb(37, 37, 38);
-pub(super) const USER_BUBBLE: Color32 = Color32::from_rgb(38, 79, 120);
-pub(super) const ERROR_BG: Color32 = Color32::from_rgb(90, 29, 29);
-pub(super) const DANGER: Color32 = Color32::from_rgb(241, 76, 76);
-pub(super) const OK: Color32 = Color32::from_rgb(137, 209, 133);
-pub(super) const WARN: Color32 = Color32::from_rgb(204, 167, 0);
+pub(super) const ACTIVITY_BG: Color32 = Color32::from_rgb(22, 24, 29);
+pub(super) const SIDE_BG: Color32 = Color32::from_rgb(27, 30, 36);
+pub(super) const EDITOR_BG: Color32 = Color32::from_rgb(32, 36, 44);
+pub(super) const BORDER: Color32 = Color32::from_rgb(47, 54, 67);
+pub(super) const ACCENT: Color32 = Color32::from_rgb(59, 130, 246);
+pub(super) const STATUS_BG: Color32 = Color32::from_rgb(22, 24, 29);
+pub(super) const TEXT: Color32 = Color32::from_rgb(230, 233, 239);
+pub(super) const BRIGHT: Color32 = Color32::from_rgb(248, 250, 252);
+pub(super) const MUTED: Color32 = Color32::from_rgb(148, 160, 180);
+pub(super) const INPUT_BG: Color32 = Color32::from_rgb(39, 44, 54);
+pub(super) const INPUT_BORDER: Color32 = Color32::from_rgb(56, 64, 79);
+pub(super) const HOVER: Color32 = Color32::from_rgb(43, 49, 61);
+pub(super) const SELECTED: Color32 = Color32::from_rgb(36, 59, 97);
+pub(super) const CARD: Color32 = Color32::from_rgb(39, 44, 54);
+pub(super) const USER_BUBBLE: Color32 = Color32::from_rgb(37, 65, 108);
+pub(super) const ERROR_BG: Color32 = Color32::from_rgb(82, 32, 38);
+pub(super) const DANGER: Color32 = Color32::from_rgb(248, 113, 113);
+pub(super) const OK: Color32 = Color32::from_rgb(74, 222, 128);
+pub(super) const WARN: Color32 = Color32::from_rgb(251, 191, 36);
 
-const TAB_HEIGHT: f32 = 35.0;
+const TAB_HEIGHT: f32 = 38.0;
 const NOTICE_SECS: u64 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,21 +66,22 @@ pub(super) enum TabEvent {
 }
 
 pub(super) fn install_style(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
     let mut style = (*ctx.style()).clone();
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = EDITOR_BG;
     visuals.window_fill = CARD;
     visuals.window_stroke = Stroke::new(1.0_f32, INPUT_BORDER);
-    visuals.window_corner_radius = CornerRadius::same(6);
-    visuals.menu_corner_radius = CornerRadius::same(4);
-    visuals.window_shadow = egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(120) };
-    visuals.popup_shadow = egui::Shadow { offset: [0, 2], blur: 8, spread: 0, color: Color32::from_black_alpha(100) };
+    visuals.window_corner_radius = CornerRadius::same(8);
+    visuals.menu_corner_radius = CornerRadius::same(6);
+    visuals.window_shadow = egui::Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(140) };
+    visuals.popup_shadow = egui::Shadow { offset: [0, 4], blur: 12, spread: 0, color: Color32::from_black_alpha(120) };
     visuals.extreme_bg_color = INPUT_BG;
     visuals.faint_bg_color = HOVER;
     visuals.code_bg_color = INPUT_BG;
-    visuals.hyperlink_color = Color32::from_rgb(77, 170, 252);
+    visuals.hyperlink_color = Color32::from_rgb(96, 165, 250);
     visuals.selection.bg_fill = SELECTED;
-    visuals.selection.stroke = Stroke::new(1.0_f32, BRIGHT);
+    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(91, 141, 239));
     visuals.warn_fg_color = WARN;
     visuals.error_fg_color = DANGER;
     let widgets = &mut visuals.widgets;
@@ -91,23 +92,23 @@ pub(super) fn install_style(ctx: &egui::Context) {
         &mut widgets.active,
         &mut widgets.open,
     ] {
-        item.corner_radius = CornerRadius::same(3);
+        item.corner_radius = CornerRadius::same(5);
         item.expansion = 0.0;
     }
     widgets.noninteractive.bg_fill = EDITOR_BG;
     widgets.noninteractive.weak_bg_fill = EDITOR_BG;
     widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
     widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    widgets.inactive.bg_fill = INPUT_BG;
-    widgets.inactive.weak_bg_fill = INPUT_BG;
+    widgets.inactive.bg_fill = Color32::from_rgb(43, 49, 61);
+    widgets.inactive.weak_bg_fill = Color32::from_rgb(43, 49, 61);
     widgets.inactive.bg_stroke = Stroke::new(1.0_f32, INPUT_BORDER);
     widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    widgets.hovered.bg_fill = Color32::from_rgb(60, 60, 60);
-    widgets.hovered.weak_bg_fill = Color32::from_rgb(60, 60, 60);
-    widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(82, 82, 82));
+    widgets.hovered.bg_fill = Color32::from_rgb(54, 62, 77);
+    widgets.hovered.weak_bg_fill = Color32::from_rgb(54, 62, 77);
+    widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(82, 95, 118));
     widgets.hovered.fg_stroke = Stroke::new(1.0_f32, BRIGHT);
-    widgets.active.bg_fill = Color32::from_rgb(70, 70, 70);
-    widgets.active.weak_bg_fill = Color32::from_rgb(70, 70, 70);
+    widgets.active.bg_fill = Color32::from_rgb(63, 72, 89);
+    widgets.active.weak_bg_fill = Color32::from_rgb(63, 72, 89);
     widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
     widgets.active.fg_stroke = Stroke::new(1.0_f32, BRIGHT);
     widgets.open.bg_fill = INPUT_BG;
@@ -115,17 +116,21 @@ pub(super) fn install_style(ctx: &egui::Context) {
     widgets.open.bg_stroke = Stroke::new(1.0_f32, ACCENT);
     widgets.open.fg_stroke = Stroke::new(1.0_f32, BRIGHT);
     style.visuals = visuals;
-    style.spacing.item_spacing = vec2(8.0, 6.0);
-    style.spacing.button_padding = vec2(10.0, 4.0);
-    style.spacing.interact_size.y = 24.0;
+    style.spacing.item_spacing = vec2(8.0, 8.0);
+    style.spacing.button_padding = vec2(12.0, 5.0);
+    style.spacing.interact_size.y = 28.0;
     style.text_styles = [
-        (egui::TextStyle::Heading, FontId::proportional(20.0)),
-        (egui::TextStyle::Body, FontId::proportional(13.5)),
-        (egui::TextStyle::Button, FontId::proportional(13.0)),
-        (egui::TextStyle::Small, FontId::proportional(11.0)),
-        (egui::TextStyle::Monospace, FontId::monospace(13.0)),
+        (egui::TextStyle::Heading, FontId::proportional(22.0)),
+        (egui::TextStyle::Body, FontId::proportional(15.0)),
+        (egui::TextStyle::Button, FontId::proportional(14.5)),
+        (egui::TextStyle::Small, FontId::proportional(13.0)),
+        (egui::TextStyle::Monospace, FontId::monospace(14.5)),
     ]
     .into();
+    ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_style_of(egui::Theme::Dark, style.clone());
+    ctx.set_style_of(egui::Theme::Light, style.clone());
     ctx.set_style(style);
 }
 
@@ -350,20 +355,22 @@ impl App {
         let dirty = self.dirty();
         let data_dir = self.data_dir.clone();
         egui::TopBottomPanel::bottom("status")
-            .exact_height(22.0)
+            .exact_height(26.0)
             .show_separator_line(false)
-            .frame(egui::Frame::NONE.fill(STATUS_BG).inner_margin(egui::Margin::symmetric(10, 0)))
+            .frame(egui::Frame::NONE.fill(STATUS_BG).inner_margin(egui::Margin::symmetric(12, 0)))
             .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                ui.painter().hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0_f32, BORDER));
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 16.0;
-                    ui.label(egui::RichText::new(format!("数据目录  {data_dir}")).size(12.0).color(Color32::WHITE));
+                    ui.label(egui::RichText::new(format!("数据目录  {data_dir}")).size(13.0).color(MUTED));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(label) = busy {
-                            ui.label(egui::RichText::new(label).size(12.0).color(Color32::WHITE));
-                            ui.add(egui::Spinner::new().size(12.0).color(Color32::WHITE));
+                            ui.label(egui::RichText::new(label).size(13.0).color(TEXT));
+                            ui.add(egui::Spinner::new().size(13.0).color(ACCENT));
                         }
                         if dirty {
-                            ui.label(egui::RichText::new("● 未保存").size(12.0).color(Color32::WHITE));
+                            ui.label(egui::RichText::new("● 未保存").size(13.0).color(WARN));
                         }
                     });
                 });
@@ -529,7 +536,7 @@ pub(super) fn side_title(ui: &mut egui::Ui, title: &str, action: Option<&str>) -
         pos2(rect.left() + 20.0, rect.center().y),
         Align2::LEFT_CENTER,
         title,
-        FontId::proportional(12.0),
+        FontId::proportional(13.5),
         MUTED,
     );
     let Some(tip) = action else {
@@ -549,7 +556,7 @@ pub(super) fn section(
 ) -> bool {
     let id = ui.make_persistent_id(id);
     let mut open = ui.data_mut(|data| *data.get_persisted_mut_or(id, true));
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
     if response.hovered() {
         ui.painter().rect_filled(rect, 0.0, HOVER);
     }
@@ -564,7 +571,7 @@ pub(super) fn section(
         pos2(rect.left() + 22.0, rect.center().y),
         Align2::LEFT_CENTER,
         title,
-        FontId::proportional(12.0),
+        FontId::proportional(13.5),
         BRIGHT,
     );
     let mut clicked = false;
@@ -594,7 +601,7 @@ fn plus_button(ui: &mut egui::Ui, rect: Rect, id: egui::Id, tip: &str) -> bool {
 
 /// 侧栏里的一行：名字在前，说明用浅色跟在后面。
 pub(super) fn list_item(ui: &mut egui::Ui, mark: Mark, label: &str, detail: &str, selected: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
     row_body(ui, rect, &response, mark, label, detail, selected, 0.0);
     response
 }
@@ -608,7 +615,7 @@ pub(super) fn list_item_x(
     selected: bool,
     tip: &str,
 ) -> (egui::Response, bool) {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
     let close_rect = Rect::from_center_size(pos2(rect.right() - 14.0, rect.center().y), vec2(18.0, 18.0));
     let close = ui.interact(close_rect, response.id.with("x"), Sense::click());
     row_body(ui, rect, &response, mark, label, detail, selected || close.hovered(), 22.0);
@@ -650,7 +657,7 @@ fn row_body(
             rect.left() + 34.0
         }
     };
-    let name = painter.layout_no_wrap(label.to_string(), FontId::proportional(13.0), if selected { BRIGHT } else { TEXT });
+    let name = painter.layout_no_wrap(label.to_string(), FontId::proportional(14.5), if selected { BRIGHT } else { TEXT });
     let name_width = name.size().x;
     let top = rect.center().y - name.size().y / 2.0;
     painter.galley(pos2(left, top), name, TEXT);
@@ -659,7 +666,7 @@ fn row_body(
             pos2(left + 8.0 + name_width, rect.center().y),
             Align2::LEFT_CENTER,
             detail,
-            FontId::proportional(11.5),
+            FontId::proportional(13.0),
             MUTED,
         );
     }
@@ -667,7 +674,7 @@ fn row_body(
 
 pub(super) fn side_hint(ui: &mut egui::Ui, text: &str) {
     egui::Frame::NONE.inner_margin(egui::Margin { left: 20, right: 12, top: 2, bottom: 4 }).show(ui, |ui| {
-        ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(MUTED)).wrap());
+        ui.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(MUTED)).wrap());
     });
 }
 
@@ -696,7 +703,7 @@ pub(super) fn tab_strip(ui: &mut egui::Ui, tabs: &[Tab], current: View, actions:
 
 fn tab(ui: &mut egui::Ui, item: &Tab, active: bool) -> Option<TabEvent> {
     let color = if active { BRIGHT } else { MUTED };
-    let galley = ui.painter().layout_no_wrap(item.label.clone(), FontId::proportional(13.0), color);
+    let galley = ui.painter().layout_no_wrap(item.label.clone(), FontId::proportional(14.5), color);
     let marked = item.dirty || item.closable;
     let width = (galley.size().x + 24.0 + if marked { 22.0 } else { 0.0 }).min(260.0);
     let (rect, response) = ui.allocate_exact_size(vec2(width, TAB_HEIGHT), Sense::click());
@@ -735,7 +742,7 @@ fn tab(ui: &mut egui::Ui, item: &Tab, active: bool) -> Option<TabEvent> {
 
 /// 标签条右边的文字操作。
 pub(super) fn bar_action(ui: &mut egui::Ui, text: &str) -> bool {
-    ui.add(egui::Button::new(egui::RichText::new(text).size(12.5).color(TEXT)).frame(false)).clicked()
+    ui.add(egui::Button::new(egui::RichText::new(text).size(14.0).color(TEXT)).frame(false)).clicked()
 }
 
 pub(super) fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
@@ -744,7 +751,7 @@ pub(super) fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> bo
 }
 
 pub(super) fn danger_button(ui: &mut egui::Ui, text: &str) -> bool {
-    let button = egui::Button::new(egui::RichText::new(text).color(Color32::WHITE)).fill(Color32::from_rgb(161, 38, 38));
+    let button = egui::Button::new(egui::RichText::new(text).color(Color32::WHITE)).fill(Color32::from_rgb(185, 56, 62));
     ui.add(button).clicked()
 }
 
@@ -761,17 +768,45 @@ pub(super) fn page(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui))
         });
 }
 
+/// 表单页的置顶头部：不随下方滚动区滚动，底部带细分割线。
+pub(super) fn sticky_header(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::NONE
+        .fill(EDITOR_BG)
+        .inner_margin(egui::Margin { left: 32, right: 24, top: 18, bottom: 14 })
+        .show(ui, |ui| {
+            ui.set_max_width(ui.available_width().min(760.0));
+            add(ui);
+        });
+    let (sep, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(sep.x_range(), sep.center().y, Stroke::new(1.0_f32, BORDER));
+}
+
+/// 表单页的可滚动正文区，配合 `sticky_header` 使用。
+pub(super) fn sticky_body(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Frame::NONE
+                .inner_margin(egui::Margin { left: 32, right: 24, top: 10, bottom: 28 })
+                .show(ui, |ui| {
+                    ui.set_max_width(ui.available_width().min(760.0));
+                    add(ui);
+                });
+        });
+}
+
 /// 表单里的小节标题，下面画一条分隔线。
 pub(super) fn group_title(ui: &mut egui::Ui, text: &str) {
     ui.add_space(14.0);
-    ui.label(egui::RichText::new(text).size(15.0).color(BRIGHT));
+    ui.label(egui::RichText::new(text).size(16.5).color(BRIGHT));
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0_f32, BORDER));
     ui.add_space(2.0);
 }
 
 pub(super) fn note(ui: &mut egui::Ui, text: &str) {
-    ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(MUTED)).wrap());
+    ui.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(MUTED)).wrap());
 }
 
 pub(super) fn tab_label(name: &str, fallback: &str) -> String {

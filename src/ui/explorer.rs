@@ -53,7 +53,7 @@ impl App {
                     note(ui, &format!("当前：{dir}"));
                 }
                 if !error.is_empty() {
-                    ui.add(egui::Label::new(egui::RichText::new(&error).size(12.0).color(super::shell::DANGER)).wrap());
+                    ui.add(egui::Label::new(egui::RichText::new(&error).size(13.0).color(super::shell::DANGER)).wrap());
                 }
             });
             if !dir.is_empty() && list_item(ui, Mark::Folder, "..", "上级", false).clicked() {

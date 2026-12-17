@@ -20,8 +20,9 @@ use crate::tools::Permit;
 use crate::trigger::{self, Action};
 use crate::usage;
 use shell::{
-    bar_action, danger_button, group_title, note, page, primary_button, tab_label, tab_strip, Activity, Tab, TabEvent,
-    ACCENT, BORDER, BRIGHT, CARD, DANGER, EDITOR_BG, ERROR_BG, INPUT_BG, INPUT_BORDER, MUTED, TEXT, USER_BUBBLE, WARN,
+    bar_action, danger_button, group_title, note, page, primary_button, sticky_body, sticky_header, tab_label, tab_strip,
+    Activity, Tab, TabEvent, ACCENT, BORDER, BRIGHT, CARD, DANGER, EDITOR_BG, ERROR_BG, INPUT_BG, INPUT_BORDER, MUTED,
+    TEXT, USER_BUBBLE, WARN,
 };
 
 pub fn launch() -> eframe::Result<()> {
@@ -177,7 +178,7 @@ struct App {
     browse_name: String,
     browse_body: String,
     browse_error: String,
-    join_bot: String,
+    join_search: String,
     preview_id: String,
     preview_text: String,
     input: String,
@@ -305,7 +306,7 @@ impl App {
             browse_name: String::new(),
             browse_body: String::new(),
             browse_error: String::new(),
-            join_bot: String::new(),
+            join_search: String::new(),
             preview_id: String::new(),
             preview_text: String::new(),
             input: String::new(),
@@ -679,10 +680,10 @@ impl App {
         let mut nav = None;
         page(ui, "home", |ui| {
             ui.add_space(24.0);
-            ui.label(egui::RichText::new("本机 Bot").size(30.0).color(BRIGHT));
-            ui.label(egui::RichText::new("即开即用，只保存在这台电脑上").size(15.0).color(MUTED));
+            ui.label(egui::RichText::new("本机 Bot").size(32.0).color(BRIGHT));
+            ui.label(egui::RichText::new("即开即用，只保存在这台电脑上").size(16.0).color(MUTED));
             ui.add_space(28.0);
-            ui.label(egui::RichText::new("启动").size(16.0).color(BRIGHT));
+            ui.label(egui::RichText::new("启动").size(17.5).color(BRIGHT));
             ui.add_space(4.0);
             for (text, target) in [
                 ("添加模型提供方…", Nav::NewProvider),
@@ -691,12 +692,12 @@ impl App {
                 ("新建群组…", Nav::NewGroup),
                 ("新建触发器…", Nav::NewTrigger),
             ] {
-                if ui.link(egui::RichText::new(text).size(14.0)).clicked() {
+                if ui.link(egui::RichText::new(text).size(15.5)).clicked() {
                     nav = Some(target);
                 }
             }
             ui.add_space(24.0);
-            ui.label(egui::RichText::new("步骤").size(16.0).color(BRIGHT));
+            ui.label(egui::RichText::new("步骤").size(17.5).color(BRIGHT));
             ui.add_space(4.0);
             for line in [
                 "1. 在左侧「模型提供方」里添加对话、生图、语音或视频。搜索单独在「搜索提供方」里添加 Brave、Tavily 或 SearXNG。",
@@ -714,18 +715,21 @@ impl App {
     }
 
     fn show_provider(&mut self, ui: &mut egui::Ui) {
-        page(ui, "provider-form", |ui| self.provider_form_body(ui));
+        sticky_header(ui, |ui| {
+            let search_form = is_search_provider(&self.provider_form);
+            ui.heading(match (self.provider_form.id.is_empty(), search_form) {
+                (true, true) => "添加搜索提供方",
+                (true, false) => "添加模型提供方",
+                (false, true) => "编辑搜索提供方",
+                (false, false) => "编辑模型提供方",
+            });
+            self.form_buttons(ui, true);
+        });
+        sticky_body(ui, "provider-form", |ui| self.provider_form_body(ui));
     }
 
     fn provider_form_body(&mut self, ui: &mut egui::Ui) {
         let search_form = is_search_provider(&self.provider_form);
-        ui.heading(match (self.provider_form.id.is_empty(), search_form) {
-            (true, true) => "添加搜索提供方",
-            (true, false) => "添加模型提供方",
-            (false, true) => "编辑搜索提供方",
-            (false, false) => "编辑模型提供方",
-        });
-        self.form_buttons(ui, true);
         group_title(ui, "常规");
         field(
             ui,
@@ -773,20 +777,38 @@ impl App {
             } else {
                 "这个接口只能对话"
             };
-            ui.label(egui::RichText::new(only).size(12.0).color(WARN));
+            ui.label(egui::RichText::new(only).size(13.0).color(WARN));
         }
         self.preset_buttons(ui);
         group_title(ui, "连接");
         field(ui, "接口地址", &mut self.provider_form.base_url, false, "https://");
         if self.provider_form.base_url.contains("example.openai.azure.com") {
-            ui.label(egui::RichText::new("把地址改成你的资源，例如 https://my-name.openai.azure.com").size(12.0).color(MUTED));
+            ui.label(egui::RichText::new("把地址改成你的资源，例如 https://my-name.openai.azure.com").size(13.0).color(MUTED));
         }
         field(ui, "API 密钥", &mut self.provider_form.api_key, true, "本地服务通常不用填");
         let search_kind = crate::search::is_kind(&self.provider_form.kind);
         if !search_kind {
         group_title(ui, "模型");
         let model_label = if self.provider_form.kind == "azure" { "部署名" } else { "默认模型" };
-        field(ui, model_label, &mut self.provider_form.model, false, "可稍后从模型列表选择");
+        setting_label(ui, model_label);
+        let busy = self.job.is_some();
+        let mut fetch_models = false;
+        ui.horizontal(|ui| {
+            let btn_width = 96.0;
+            let input_width = (ui.available_width() - btn_width - ui.spacing().item_spacing.x).max(160.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.provider_form.model)
+                    .desired_width(input_width)
+                    .margin(egui::Margin::symmetric(8, 6))
+                    .hint_text("可稍后从模型列表选择"),
+            );
+            if ui.add_enabled(!busy, egui::Button::new("读取模型").min_size(egui::vec2(btn_width, 30.0))).clicked() {
+                fetch_models = true;
+            }
+        });
+        if fetch_models {
+            self.start_probe(ProbeKind::Models, true);
+        }
         let task = providers::task_of(&self.provider_form.task).unwrap_or("chat");
         let model_hint = match task {
             "image" => "默认模型填生图模型的名字",
@@ -795,7 +817,7 @@ impl App {
             _ => "",
         };
         if !model_hint.is_empty() {
-            ui.label(egui::RichText::new(model_hint).size(12.0).color(MUTED));
+            ui.label(egui::RichText::new(model_hint).size(13.0).color(MUTED));
         }
         if task == "speech" {
             field(ui, "语音角色", &mut self.provider_form.voice, false, "留空时 Gemini 用 Kore，其他用 alloy");
@@ -808,21 +830,24 @@ impl App {
     }
 
     fn show_bot(&mut self, ui: &mut egui::Ui) {
-        page(ui, "bot-form", |ui| self.bot_form_body(ui));
+        let mut go_chat = None;
+        sticky_header(ui, |ui| {
+            ui.heading(if self.bot_form.id.is_empty() { "新建 Bot" } else { "Bot" });
+            self.form_buttons(ui, false);
+            if self.bot_form.id.is_empty() {
+                note(ui, "保存后，到左侧「会话」的「单聊」里选择这个 Bot。");
+            } else if ui.link("和这个 Bot 聊天").clicked() {
+                go_chat = Some(self.bot_form.id.clone());
+            }
+        });
+        if let Some(chat_id) = go_chat {
+            self.navigate(Nav::Chat(chat_id));
+            return;
+        }
+        sticky_body(ui, "bot-form", |ui| self.bot_form_body(ui));
     }
 
     fn bot_form_body(&mut self, ui: &mut egui::Ui) {
-        ui.heading(if self.bot_form.id.is_empty() { "新建 Bot" } else { "Bot" });
-        self.form_buttons(ui, false);
-        if self.bot_form.id.is_empty() {
-            note(ui, "保存后，到左侧「会话」的「单聊」里选择这个 Bot。");
-        } else {
-            let chat_id = self.bot_form.id.clone();
-            if ui.link("和这个 Bot 聊天").clicked() {
-                self.navigate(Nav::Chat(chat_id));
-                return;
-            }
-        }
         group_title(ui, "常规");
         field(ui, "名字", &mut self.bot_form.name, false, "例如：日程助手");
         let options = self
@@ -891,25 +916,49 @@ impl App {
             .map(|item| item.models.clone())
             .unwrap_or_default();
         let choices = providers::model_choices(&known, &self.bot_form.model);
+        let busy = self.job.is_some();
+        let can_fetch = !busy && !self.bot_form.provider_id.is_empty();
+        let mut fetch_models = false;
+        setting_label(ui, "模型");
+        let btn_width = 96.0;
         if choices.is_empty() {
-            field(ui, "模型", &mut self.bot_form.model, false, "留空则使用提供方的默认模型");
+            ui.horizontal(|ui| {
+                let input_width = (ui.available_width() - btn_width - ui.spacing().item_spacing.x).max(160.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.bot_form.model)
+                        .desired_width(input_width)
+                        .margin(egui::Margin::symmetric(8, 6))
+                        .hint_text("留空则使用提供方的默认模型"),
+                );
+                if ui.add_enabled(can_fetch, egui::Button::new("读取模型").min_size(egui::vec2(btn_width, 30.0))).clicked() {
+                    fetch_models = true;
+                }
+            });
             if !self.bot_form.provider_id.is_empty() {
-                note(ui, "先在这个提供方里点「读取模型」，这里就能选择");
+                note(ui, "点右侧「读取模型」拉取列表，这里就能直接选择");
             }
         } else {
-            setting_label(ui, "模型");
             let mut picked = self.bot_form.model.clone();
             let shown = if picked.is_empty() { hint.clone() } else { picked.clone() };
-            egui::ComboBox::from_id_salt("bot-model")
-                .selected_text(shown)
-                .width(ui.available_width())
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut picked, String::new(), hint);
-                    for name in &choices {
-                        ui.selectable_value(&mut picked, name.clone(), name);
-                    }
-                });
+            ui.horizontal(|ui| {
+                let combo_width = (ui.available_width() - btn_width - ui.spacing().item_spacing.x).max(160.0);
+                egui::ComboBox::from_id_salt("bot-model")
+                    .selected_text(shown)
+                    .width(combo_width)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut picked, String::new(), hint);
+                        for name in &choices {
+                            ui.selectable_value(&mut picked, name.clone(), name);
+                        }
+                    });
+                if ui.add_enabled(can_fetch, egui::Button::new("读取模型").min_size(egui::vec2(btn_width, 30.0))).clicked() {
+                    fetch_models = true;
+                }
+            });
             self.bot_form.model = picked;
+        }
+        if fetch_models {
+            self.start_probe(ProbeKind::Models, false);
         }
         group_title(ui, "提示词");
         setting_label(ui, "系统提示词");
@@ -1012,32 +1061,22 @@ impl App {
     }
 
     fn show_group_settings(&mut self, ui: &mut egui::Ui) {
-        page(ui, "group-settings", |ui| self.group_settings_body(ui));
-    }
-
-    fn group_settings_body(&mut self, ui: &mut egui::Ui) {
-        ui.heading("群组设置");
-        note(ui, "你的话会先记下来，Bot 再按加入顺序一个一个回复");
         let mut save = false;
         let mut cancel = false;
         let mut remove = false;
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            save = primary_button(ui, "保存", true);
-            if ui.button("取消").clicked() {
-                cancel = true;
-            }
-            if ui.button("删除群组").clicked() {
-                remove = true;
-            }
+        sticky_header(ui, |ui| {
+            ui.heading("群组设置");
+            note(ui, "你的话会先记下来，Bot 再按加入顺序一个一个回复");
+            ui.horizontal_wrapped(|ui| {
+                save = primary_button(ui, "保存", true);
+                if ui.button("取消").clicked() {
+                    cancel = true;
+                }
+                if ui.button("删除群组").clicked() {
+                    remove = true;
+                }
+            });
         });
-        group_title(ui, "常规");
-        field(ui, "名字", &mut self.group_name, false, "例如：项目讨论");
-        folder_field(ui, &mut self.group_folder, "选择群组的文件夹");
-        note(ui, "保存后，群里的 Bot 会读取这个文件夹，也可以把内容写进去。读到的文本会发给模型");
-        group_title(ui, "终端");
-        terminal_picker(ui, "group-terminal", &mut self.group_terminal);
-        note(ui, "群里的终端只看这里，不看 Bot 自己的权限。");
         if save {
             match self.save_group() {
                 Ok(()) => self.set_ok("已保存"),
@@ -1057,6 +1096,17 @@ impl App {
                 self.confirm = Some(Confirm::Group(self.group_id.clone()));
             }
         }
+        sticky_body(ui, "group-settings", |ui| self.group_settings_body(ui));
+    }
+
+    fn group_settings_body(&mut self, ui: &mut egui::Ui) {
+        group_title(ui, "常规");
+        field(ui, "名字", &mut self.group_name, false, "例如：项目讨论");
+        folder_field(ui, &mut self.group_folder, "选择群组的文件夹");
+        note(ui, "保存后，群里的 Bot 会读取这个文件夹，也可以把内容写进去。读到的文本会发给模型");
+        group_title(ui, "终端");
+        terminal_picker(ui, "group-terminal", &mut self.group_terminal);
+        note(ui, "群里的终端只看这里，不看 Bot 自己的权限。");
 
         let member_ids = self
             .groups
@@ -1068,11 +1118,19 @@ impl App {
             .bots
             .iter()
             .filter(|bot| !member_ids.contains(&bot.id))
-            .map(|bot| (bot.id.clone(), bot.name.clone()))
+            .map(|bot| {
+                let detail = if bot.model.is_empty() {
+                    self.providers
+                        .iter()
+                        .find(|item| item.id == bot.provider_id)
+                        .map(|item| item.name.clone())
+                        .unwrap_or_default()
+                } else {
+                    bot.model.clone()
+                };
+                (bot.id.clone(), bot.name.clone(), detail)
+            })
             .collect::<Vec<_>>();
-        if !choices.iter().any(|(id, _)| id == &self.join_bot) {
-            self.join_bot.clear();
-        }
         group_title(ui, &format!("成员（{} / 12）", member_ids.len()));
         if member_ids.is_empty() {
             note(ui, "还没有 Bot");
@@ -1083,8 +1141,8 @@ impl App {
             egui::Frame::NONE
                 .fill(CARD)
                 .stroke(egui::Stroke::new(1.0_f32, BORDER))
-                .corner_radius(egui::CornerRadius::same(4))
-                .inner_margin(egui::Margin::symmetric(10, 4))
+                .corner_radius(egui::CornerRadius::same(5))
+                .inner_margin(egui::Margin::symmetric(12, 6))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -1098,33 +1156,79 @@ impl App {
                     });
                 });
         }
-        ui.add_space(4.0);
+        ui.add_space(6.0);
+        let mut join_id = None;
+        let full = member_ids.len() >= 12;
         if self.bots.is_empty() {
             note(ui, "先保存一个 Bot，才能加入群组");
         } else if choices.is_empty() {
             note(ui, "保存的 Bot 都已经在群里");
+        } else if full {
+            note(ui, "群组成员已达到 12 个上限");
         } else {
-            let mut selected = self.join_bot.clone();
-            let shown = choices
-                .iter()
-                .find(|(id, _)| id == &selected)
-                .map(|(_, name)| name.clone())
-                .unwrap_or_else(|| "选择 Bot".to_string());
+            let mut enter_pressed = false;
             ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("group-join")
-                    .selected_text(shown)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut selected, String::new(), "选择 Bot");
-                        for (id, name) in &choices {
-                            ui.selectable_value(&mut selected, id.clone(), name);
-                        }
-                    });
-                self.join_bot = selected;
-                let can_join = !self.join_bot.is_empty();
-                if ui.add_enabled(can_join, egui::Button::new("加入")).clicked() {
-                    self.join_selected_bot();
+                let clear_w = if self.join_search.is_empty() { 0.0 } else { 64.0 + ui.spacing().item_spacing.x };
+                let search_w = (ui.available_width() - clear_w).max(180.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.join_search)
+                        .desired_width(search_w)
+                        .margin(egui::Margin::symmetric(8, 6))
+                        .hint_text("搜索 Bot 名称或模型添加…"),
+                );
+                if resp.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    enter_pressed = true;
+                }
+                if !self.join_search.is_empty() && ui.button("清空").clicked() {
+                    self.join_search.clear();
                 }
             });
+            let query = self.join_search.trim().to_lowercase();
+            let filtered = choices
+                .iter()
+                .filter(|(_, name, detail)| {
+                    query.is_empty()
+                        || name.to_lowercase().contains(&query)
+                        || detail.to_lowercase().contains(&query)
+                })
+                .collect::<Vec<_>>();
+            if enter_pressed && filtered.len() == 1 {
+                join_id = Some(filtered[0].0.clone());
+            }
+            if filtered.is_empty() {
+                note(ui, "没有匹配的未加入 Bot");
+            } else {
+                egui::Frame::NONE
+                    .fill(INPUT_BG)
+                    .stroke(egui::Stroke::new(1.0_f32, INPUT_BORDER))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .id_salt("group-join-candidates")
+                            .max_height(190.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for (id, name, detail) in &filtered {
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new(name).color(BRIGHT));
+                                        if !detail.is_empty() {
+                                            ui.label(egui::RichText::new(detail).size(13.0).color(MUTED));
+                                        }
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if ui.small_button("加入").clicked() {
+                                                join_id = Some(id.clone());
+                                            }
+                                        });
+                                    });
+                                }
+                            });
+                    });
+            }
+        }
+        if let Some(bot_id) = join_id {
+            self.join_bot_by_id(&bot_id);
         }
         if let Some(bot_id) = kick {
             self.kick_bot(&bot_id);
@@ -1217,7 +1321,7 @@ impl App {
             }
             if !names.is_empty() {
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new(format!("附件 {names}")).size(12.0).color(MUTED));
+                ui.label(egui::RichText::new(format!("附件 {names}")).size(13.0).color(MUTED));
             }
             if !file_owned.is_empty() {
                 ui.add_space(4.0);
@@ -1233,7 +1337,7 @@ impl App {
         }
         if !mine {
             if let Some(line) = usage::label(input_tokens, output_tokens) {
-                ui.label(egui::RichText::new(line).size(11.0).color(MUTED));
+                ui.label(egui::RichText::new(line).size(12.5).color(MUTED));
             }
         }
     }
@@ -1325,7 +1429,7 @@ impl App {
                                 .id(egui::Id::new("composer-input"))
                                 .interactive(!busy)
                                 .frame(false)
-                                .font(egui::FontId::proportional(14.0))
+                                .font(egui::FontId::proportional(15.5))
                                 .text_color(egui::Color32::WHITE)
                                 .desired_width(width)
                                 .hint_text(&hint)
@@ -1472,7 +1576,6 @@ impl App {
         let mut cancel = false;
         let mut remove = false;
         let mut test = false;
-        let mut models = false;
         let saved = if provider {
             !self.provider_form.id.is_empty()
         } else {
@@ -1484,10 +1587,6 @@ impl App {
             }
             if provider && ui.add_enabled(!busy, egui::Button::new("测试连接")).clicked() {
                 test = true;
-            }
-            let search_form = provider && (crate::search::is_kind(&self.provider_form.kind) || self.provider_form.task == "search");
-            if !search_form && ui.add_enabled(!busy, egui::Button::new("读取模型")).clicked() {
-                models = true;
             }
             if ui.button("取消").clicked() {
                 cancel = true;
@@ -1504,9 +1603,6 @@ impl App {
         }
         if test {
             self.start_probe(ProbeKind::Test, true);
-        }
-        if models {
-            self.start_probe(ProbeKind::Models, provider);
         }
         if cancel {
             self.abandon();
@@ -1861,24 +1957,37 @@ impl App {
     }
 
     fn show_mcp(&mut self, ui: &mut egui::Ui) {
-        page(ui, "mcp-form", |ui| self.mcp_form_body(ui));
-    }
-
-    fn mcp_form_body(&mut self, ui: &mut egui::Ui) {
-        ui.heading(if self.mcp_form.id.is_empty() { "添加 MCP 服务" } else { "MCP 服务" });
-        ui.add_space(4.0);
         let mut save = false;
         let mut cancel = false;
         let mut remove = false;
-        ui.horizontal_wrapped(|ui| {
-            save = primary_button(ui, "保存", true);
-            if ui.button("取消").clicked() {
-                cancel = true;
-            }
-            if !self.mcp_form.id.is_empty() && ui.button("删除").clicked() {
-                remove = true;
-            }
+        sticky_header(ui, |ui| {
+            ui.heading(if self.mcp_form.id.is_empty() { "添加 MCP 服务" } else { "MCP 服务" });
+            ui.horizontal_wrapped(|ui| {
+                save = primary_button(ui, "保存", true);
+                if ui.button("取消").clicked() {
+                    cancel = true;
+                }
+                if !self.mcp_form.id.is_empty() && ui.button("删除").clicked() {
+                    remove = true;
+                }
+            });
         });
+        if save {
+            match self.save_mcp() {
+                Ok(()) => self.set_ok("已保存"),
+                Err(err) => self.set_err(err),
+            }
+        }
+        if cancel {
+            self.abandon();
+        }
+        if remove {
+            self.confirm = Some(Confirm::Mcp(self.mcp_form.id.clone()));
+        }
+        sticky_body(ui, "mcp-form", |ui| self.mcp_form_body(ui));
+    }
+
+    fn mcp_form_body(&mut self, ui: &mut egui::Ui) {
         group_title(ui, "常规");
         field(ui, "名字", &mut self.mcp_form.name, false, "例如：文件服务");
         field(ui, "命令", &mut self.mcp_form.command, false, "例如：npx 或一个可执行文件");
@@ -1898,18 +2007,6 @@ impl App {
         );
         ui.checkbox(&mut self.mcp_form.enabled, "启用");
         note(ui, "只支持本机 stdio。Bot 打开 MCP 开关后，下次说话会启动已启用的服务。");
-        if save {
-            match self.save_mcp() {
-                Ok(()) => self.set_ok("已保存"),
-                Err(err) => self.set_err(err),
-            }
-        }
-        if cancel {
-            self.abandon();
-        }
-        if remove {
-            self.confirm = Some(Confirm::Mcp(self.mcp_form.id.clone()));
-        }
     }
 
     fn fill_mcp(&mut self, server: Server) {
@@ -1942,39 +2039,56 @@ impl App {
     }
 
     fn show_trigger(&mut self, ui: &mut egui::Ui) {
-        page(ui, "trigger-form", |ui| self.trigger_form_body(ui));
-    }
-
-    fn trigger_form_body(&mut self, ui: &mut egui::Ui) {
-        ui.heading(if self.trigger_form.id.is_empty() { "新建触发器" } else { "触发器" });
-        ui.add_space(4.0);
         let mut save = false;
         let mut cancel = false;
         let mut remove = false;
-        ui.horizontal_wrapped(|ui| {
-            save = primary_button(ui, "保存", true);
-            if ui.button("取消").clicked() {
-                cancel = true;
-            }
-            if !self.trigger_form.id.is_empty() && ui.button("删除").clicked() {
-                remove = true;
+        let mut go_nav = None;
+        sticky_header(ui, |ui| {
+            ui.heading(if self.trigger_form.id.is_empty() { "新建触发器" } else { "触发器" });
+            ui.horizontal_wrapped(|ui| {
+                save = primary_button(ui, "保存", true);
+                if ui.button("取消").clicked() {
+                    cancel = true;
+                }
+                if !self.trigger_form.id.is_empty() && ui.button("删除").clicked() {
+                    remove = true;
+                }
+            });
+            let open = match &self.trigger_form.action {
+                Action::TalkToBot { bot_id, .. } if self.bots.iter().any(|bot| bot.id == *bot_id) => {
+                    Some(("打开这个对话", Nav::Chat(bot_id.clone())))
+                }
+                Action::TalkInGroup { group_id, .. } if self.groups.iter().any(|group| group.id == *group_id) => {
+                    Some(("打开这个群组", Nav::Group(group_id.clone())))
+                }
+                Action::TalkToBot { .. } | Action::TalkInGroup { .. } => None,
+            };
+            if let Some((label, nav)) = open {
+                if ui.link(label).clicked() {
+                    go_nav = Some(nav);
+                }
             }
         });
-        let open = match &self.trigger_form.action {
-            Action::TalkToBot { bot_id, .. } if self.bots.iter().any(|bot| bot.id == *bot_id) => {
-                Some(("打开这个对话", Nav::Chat(bot_id.clone())))
-            }
-            Action::TalkInGroup { group_id, .. } if self.groups.iter().any(|group| group.id == *group_id) => {
-                Some(("打开这个群组", Nav::Group(group_id.clone())))
-            }
-            Action::TalkToBot { .. } | Action::TalkInGroup { .. } => None,
-        };
-        if let Some((label, nav)) = open {
-            if ui.link(label).clicked() {
-                self.navigate(nav);
-                return;
+        if let Some(nav) = go_nav {
+            self.navigate(nav);
+            return;
+        }
+        if save {
+            match self.save_trigger() {
+                Ok(()) => self.set_ok("已保存"),
+                Err(err) => self.set_err(err),
             }
         }
+        if cancel {
+            self.abandon();
+        }
+        if remove {
+            self.confirm = Some(Confirm::Trigger(self.trigger_form.id.clone()));
+        }
+        sticky_body(ui, "trigger-form", |ui| self.trigger_form_body(ui));
+    }
+
+    fn trigger_form_body(&mut self, ui: &mut egui::Ui) {
         group_title(ui, "常规");
         field(ui, "名字", &mut self.trigger_form.name, false, "例如：早报");
         ui.checkbox(&mut self.trigger_form.enabled, "启用");
@@ -2085,18 +2199,6 @@ impl App {
                         .hint_text("没点名时，群里的 Bot 都会回复"),
                 );
             }
-        }
-        if save {
-            match self.save_trigger() {
-                Ok(()) => self.set_ok("已保存"),
-                Err(err) => self.set_err(err),
-            }
-        }
-        if cancel {
-            self.abandon();
-        }
-        if remove {
-            self.confirm = Some(Confirm::Trigger(self.trigger_form.id.clone()));
         }
     }
 
@@ -2370,7 +2472,7 @@ impl App {
                 }
             }
         }
-        self.join_bot.clear();
+        self.join_search.clear();
         self.preview_id.clear();
         self.preview_text.clear();
         self.input.clear();
@@ -2393,21 +2495,20 @@ impl App {
         self.reset_browse();
         self.group_messages.clear();
         self.group_files.clear();
-        self.join_bot.clear();
+        self.join_search.clear();
         self.preview_id.clear();
         self.preview_text.clear();
     }
 
-    fn join_selected_bot(&mut self) {
-        let bot_id = self.join_bot.clone();
+    fn join_bot_by_id(&mut self, bot_id: &str) {
         if bot_id.is_empty() {
             return;
         }
-        match group::add_bot(&self.store, &self.group_id, &bot_id) {
+        match group::add_bot(&self.store, &self.group_id, bot_id) {
             Ok(_) => match group::list(&self.store) {
                 Ok(groups) => {
                     self.groups = groups;
-                    self.join_bot.clear();
+                    self.join_search.clear();
                     self.set_ok("已加入");
                 }
                 Err(err) => self.set_err(err),
@@ -2696,14 +2797,14 @@ fn message_area(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
 /// 文件预览标签：上面是路径，下面是等宽正文。
 fn show_preview(ui: &mut egui::Ui, title: &str, body: &str) {
     egui::Frame::NONE.inner_margin(egui::Margin { left: 20, right: 20, top: 6, bottom: 6 }).show(ui, |ui| {
-        ui.label(egui::RichText::new(title).size(12.0).color(MUTED));
+        ui.label(egui::RichText::new(title).size(13.0).color(MUTED));
     });
     egui::ScrollArea::both()
         .id_salt(("preview", title))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             egui::Frame::NONE.inner_margin(egui::Margin { left: 20, right: 20, top: 0, bottom: 16 }).show(ui, |ui| {
-                ui.label(egui::RichText::new(body).monospace().size(13.0).color(TEXT));
+                ui.label(egui::RichText::new(body).monospace().size(14.5).color(TEXT));
             });
         });
 }
@@ -2717,7 +2818,7 @@ fn bubble(ui: &mut egui::Ui, caption: Option<&str>, text: &str, mine: bool, extr
     };
     if let Some(caption) = caption {
         ui.with_layout(layout, |ui| {
-            ui.label(egui::RichText::new(caption).size(11.0).color(MUTED));
+            ui.label(egui::RichText::new(caption).size(12.5).color(MUTED));
         });
     }
     ui.with_layout(layout, |ui| {
@@ -2733,7 +2834,7 @@ fn bubble(ui: &mut egui::Ui, caption: Option<&str>, text: &str, mine: bool, extr
         frame.show(ui, |ui| {
             ui.set_max_width(max_width);
             ui.vertical(|ui| {
-                ui.label(egui::RichText::new(text).size(14.5).color(if mine { BRIGHT } else { TEXT }));
+                ui.label(egui::RichText::new(text).size(15.5).color(if mine { BRIGHT } else { TEXT }));
                 extra(ui);
             });
         });
